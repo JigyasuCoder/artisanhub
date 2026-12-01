@@ -1,8 +1,8 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import L from 'leaflet';
-import { Map as MapIcon, ChevronDown, ChevronUp, LocateFixed, X } from 'lucide-react';
+import { MapPin, ChevronDown, ChevronUp, Compass, LocateFixed, X } from 'lucide-react';
 
-const DEFAULT_CENTER = [12.9716, 77.5946]; // Bengaluru default viewport center
+const DEFAULT_CENTER = [12.9716, 77.5946]; // Bengaluru
 
 export default function NeighborhoodMapPanel({
   artworks = [],
@@ -18,387 +18,361 @@ export default function NeighborhoodMapPanel({
 }) {
   const mapContainerRef = useRef(null);
   const mapInstanceRef = useRef(null);
-  const layersRef = useRef({
-    customerMarker: null,
-    radiusCircle: null,
-    artistLayerGroup: null
-  });
-  const onSelectMapPointRef = useRef(onSelectMapPoint);
+  const layerGroupRef = useRef(null);
+  const onSelectRef = useRef(onSelectMapPoint);
   const onQuickViewRef = useRef(onQuickView);
 
   useEffect(() => {
-    onSelectMapPointRef.current = onSelectMapPoint;
-  }, [onSelectMapPoint]);
-
-  useEffect(() => {
+    onSelectRef.current = onSelectMapPoint;
     onQuickViewRef.current = onQuickView;
-  }, [onQuickView]);
+  }, [onSelectMapPoint, onQuickView]);
 
-  const mappedArtworks = artworks.filter(
-    (art) =>
-      typeof art.roughLat === 'number' &&
-      Number.isFinite(art.roughLat) &&
-      typeof art.roughLng === 'number' &&
-      Number.isFinite(art.roughLng)
+  const geoArtworks = useMemo(
+    () =>
+      artworks.filter(
+        (art) =>
+          typeof art?.roughLat === 'number' &&
+          Number.isFinite(art.roughLat) &&
+          typeof art?.roughLng === 'number' &&
+          Number.isFinite(art.roughLng)
+      ),
+    [artworks]
   );
 
-  // Group artworks sharing the same rough neighborhood centroid so markers never stack unreadably
-  const studioGroupsCount = new Set(
-    mappedArtworks.map((a) => `${a.roughLat.toFixed(4)},${a.roughLng.toFixed(4)}`)
-  ).size;
-
-  // Initialize Leaflet map instance when panel expands; clean up on collapse or unmount
+  // Initialize Leaflet map only when panel is open
   useEffect(() => {
     if (!isOpen || !mapContainerRef.current) {
-      if (mapInstanceRef.current) {
-        mapInstanceRef.current.remove();
-        mapInstanceRef.current = null;
-        layersRef.current = {
-          customerMarker: null,
-          radiusCircle: null,
-          artistLayerGroup: null
-        };
-      }
-      return;
+      return undefined;
     }
 
+    const initialCenter = customerLocation
+      ? [customerLocation.lat, customerLocation.lng]
+      : geoArtworks.length > 0
+        ? [geoArtworks[0].roughLat, geoArtworks[0].roughLng]
+        : DEFAULT_CENTER;
+
     const map = L.map(mapContainerRef.current, {
-      center: DEFAULT_CENTER,
+      center: initialCenter,
       zoom: 12,
       zoomControl: true,
       scrollWheelZoom: false
     });
 
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 18,
-      attribution: '&copy; OpenStreetMap contributors'
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 19
     }).addTo(map);
 
-    const artistLayerGroup = L.layerGroup().addTo(map);
+    const layerGroup = L.layerGroup().addTo(map);
+    mapInstanceRef.current = map;
+    layerGroupRef.current = layerGroup;
 
     map.on('click', (e) => {
-      if (onSelectMapPointRef.current && e?.latlng) {
-        onSelectMapPointRef.current({
-          lat: e.latlng.lat,
-          lng: e.latlng.lng
-        });
+      if (onSelectRef.current && e?.latlng) {
+        onSelectRef.current({ lat: e.latlng.lat, lng: e.latlng.lng });
       }
     });
 
-    mapInstanceRef.current = map;
-    layersRef.current = {
-      customerMarker: null,
-      radiusCircle: null,
-      artistLayerGroup
-    };
-
-    const resizeTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
       map.invalidateSize();
     }, 80);
 
     return () => {
-      clearTimeout(resizeTimer);
+      clearTimeout(timer);
       map.remove();
       mapInstanceRef.current = null;
-      layersRef.current = {
-        customerMarker: null,
-        radiusCircle: null,
-        artistLayerGroup: null
-      };
+      layerGroupRef.current = null;
     };
+    // Only recreate map when panel opens/closes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
-  // Synchronize customer pin, radius circle, and artist studio markers whenever filters or theme change
+  // Sync markers, radius circle, and bounds whenever data/theme changes
   useEffect(() => {
     const map = mapInstanceRef.current;
-    if (!isOpen || !map) return;
+    const layerGroup = layerGroupRef.current;
+    if (!isOpen || !map || !layerGroup) return;
 
-    const { artistLayerGroup } = layersRef.current;
-    if (layersRef.current.customerMarker) {
-      layersRef.current.customerMarker.remove();
-      layersRef.current.customerMarker = null;
-    }
-    if (layersRef.current.radiusCircle) {
-      layersRef.current.radiusCircle.remove();
-      layersRef.current.radiusCircle = null;
-    }
-    if (artistLayerGroup) {
-      artistLayerGroup.clearLayers();
-    }
+    layerGroup.clearLayers();
 
-    const accentHex = isArtist ? '#047857' : '#f59e0b';
-    const accentFillHex = isArtist ? '#10b981' : '#fbbf24';
-
-    const validArtworks = artworks.filter(
-      (art) =>
-        typeof art.roughLat === 'number' &&
-        Number.isFinite(art.roughLat) &&
-        typeof art.roughLng === 'number' &&
-        Number.isFinite(art.roughLng)
-    );
-
-    // Group matching artworks by rounded centroid
-    const groups = new Map();
-    for (const art of validArtworks) {
-      const key = `${art.roughLat.toFixed(4)},${art.roughLng.toFixed(4)}`;
-      if (!groups.has(key)) {
-        groups.set(key, {
-          lat: art.roughLat,
-          lng: art.roughLng,
-          location: art.location || 'Neighborhood Studio',
-          items: []
-        });
-      }
-      groups.get(key).items.push(art);
-    }
-
+    const accentHex = isArtist ? '#047857' : '#fbbf24';
+    const pinStroke = isArtist ? '#ffffff' : '#020617';
     const boundsPoints = [];
 
-    groups.forEach((group) => {
-      boundsPoints.push([group.lat, group.lng]);
-      const count = group.items.length;
+    // Group artworks by rough neighborhood coordinates so overlapping pins stay clickable
+    const clusters = new Map();
+    for (const art of geoArtworks) {
+      const key = `${art.roughLat.toFixed(4)},${art.roughLng.toFixed(4)}`;
+      const existing = clusters.get(key);
+      if (existing) {
+        existing.items.push(art);
+      } else {
+        clusters.set(key, {
+          lat: art.roughLat,
+          lng: art.roughLng,
+          items: [art]
+        });
+      }
+    }
 
-      const studioIcon = L.divIcon({
-        className: '',
-        iconSize: [28, 28],
-        iconAnchor: [14, 14],
-        popupAnchor: [0, -14],
-        html: `<div style="width:28px;height:28px;border-radius:9999px;background:${accentHex};color:${
-          isArtist ? '#ffffff' : '#020617'
-        };border:2px solid #ffffff;box-shadow:0 4px 12px rgba(2,6,23,0.45);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:11px;font-variant-numeric:tabular-nums;">${count}</div>`
+    for (const cluster of clusters.values()) {
+      const count = cluster.items.length;
+      const iconHtml = `
+        <div style="
+          display:flex;align-items:center;justify-content:center;
+          width:${count > 1 ? '32px' : '26px'};height:${count > 1 ? '32px' : '26px'};
+          border-radius:9999px;
+          background:${accentHex};
+          color:${isArtist ? '#ffffff' : '#020617'};
+          border:2.5px solid ${pinStroke};
+          box-shadow:0 6px 16px rgba(2,6,23,0.4);
+          font-weight:800;font-size:11px;font-family:system-ui,sans-serif;
+        ">${count > 1 ? count : '&#9679;'}</div>
+      `;
+
+      const artIcon = L.divIcon({
+        className: 'artisan-custom-pin',
+        html: iconHtml,
+        iconSize: count > 1 ? [32, 32] : [26, 26],
+        iconAnchor: count > 1 ? [16, 16] : [13, 13]
       });
 
-      const marker = L.marker([group.lat, group.lng], { icon: studioIcon });
+      const marker = L.marker([cluster.lat, cluster.lng], { icon: artIcon }).addTo(layerGroup);
+      boundsPoints.push([cluster.lat, cluster.lng]);
 
-      // Build popup content with safe DOM nodes (never innerHTML with untrusted text)
-      const popupEl = document.createElement('div');
-      popupEl.style.fontFamily = 'inherit';
-      popupEl.style.color = '#0f172a';
-      popupEl.style.maxWidth = '240px';
+      // Build XSS-safe DOM popup content
+      const popupRoot = document.createElement('div');
+      popupRoot.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+      popupRoot.style.color = '#0f172a';
+      popupRoot.style.maxHeight = '220px';
+      popupRoot.style.overflowY = 'auto';
 
       const header = document.createElement('div');
       header.style.fontSize = '11px';
       header.style.fontWeight = '700';
       header.style.color = '#475569';
       header.style.marginBottom = '6px';
-      const firstDist = group.items[0]?.distanceKm;
-      header.textContent =
-        typeof firstDist === 'number' && Number.isFinite(firstDist)
-          ? `${group.location} · ~${firstDist.toFixed(1)} km away`
-          : group.location;
-      popupEl.appendChild(header);
+      header.textContent = `${cluster.items[0].location || 'Neighborhood Studio'} (${count})`;
+      popupRoot.appendChild(header);
 
-      const list = document.createElement('div');
-      list.style.display = 'flex';
-      list.style.flexDirection = 'column';
-      list.style.gap = '6px';
-
-      group.items.slice(0, 4).forEach((art) => {
+      cluster.items.forEach((art, idx) => {
         const row = document.createElement('div');
-        row.style.display = 'flex';
-        row.style.alignItems = 'center';
-        row.style.justifyContent = 'space-between';
-        row.style.gap = '8px';
-        row.style.paddingTop = '6px';
-        row.style.borderTop = '1px solid #e2e8f0';
+        row.style.paddingTop = idx === 0 ? '0' : '8px';
+        row.style.marginTop = idx === 0 ? '0' : '8px';
+        if (idx > 0) {
+          row.style.borderTop = '1px solid #e2e8f0';
+        }
 
-        const meta = document.createElement('div');
-        meta.style.minWidth = '0';
         const titleEl = document.createElement('div');
         titleEl.style.fontSize = '12px';
         titleEl.style.fontWeight = '700';
-        titleEl.style.whiteSpace = 'nowrap';
-        titleEl.style.overflow = 'hidden';
-        titleEl.style.textOverflow = 'ellipsis';
+        titleEl.style.color = '#0f172a';
         titleEl.textContent = art.title || 'Untitled Artwork';
+        row.appendChild(titleEl);
 
-        const subEl = document.createElement('div');
-        subEl.style.fontSize = '11px';
-        subEl.style.color = '#475569';
-        subEl.style.fontVariantNumeric = 'tabular-nums';
-        subEl.textContent = `${art.artist || 'Artist'} · ₹${Number(art.price || 0).toLocaleString('en-IN')}`;
+        const metaEl = document.createElement('div');
+        metaEl.style.fontSize = '11px';
+        metaEl.style.color = '#475569';
+        metaEl.style.marginTop = '2px';
+        const distPart =
+          typeof art.distanceKm === 'number' && Number.isFinite(art.distanceKm)
+            ? ` · ~${art.distanceKm.toFixed(1)} km`
+            : '';
+        metaEl.textContent = `${art.artist || 'Local Artisan'} · ₹${Number(art.price || 0).toLocaleString('en-IN')}${distPart}`;
+        row.appendChild(metaEl);
 
-        meta.appendChild(titleEl);
-        meta.appendChild(subEl);
-
-        const viewBtn = document.createElement('button');
-        viewBtn.type = 'button';
-        viewBtn.textContent = 'View';
-        viewBtn.style.fontSize = '11px';
-        viewBtn.style.fontWeight = '700';
-        viewBtn.style.padding = '4px 8px';
-        viewBtn.style.borderRadius = '8px';
-        viewBtn.style.border = 'none';
-        viewBtn.style.cursor = 'pointer';
-        viewBtn.style.background = isArtist ? '#047857' : '#0f172a';
-        viewBtn.style.color = isArtist ? '#ffffff' : '#fbbf24';
-        viewBtn.style.flexShrink = '0';
-        viewBtn.addEventListener('click', () => {
-          if (onQuickViewRef.current) {
-            onQuickViewRef.current(art);
-          }
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = 'Quick View';
+        btn.style.marginTop = '6px';
+        btn.style.padding = '4px 10px';
+        btn.style.borderRadius = '8px';
+        btn.style.border = 'none';
+        btn.style.cursor = 'pointer';
+        btn.style.fontSize = '11px';
+        btn.style.fontWeight = '700';
+        btn.style.background = isArtist ? '#047857' : '#0f172a';
+        btn.style.color = isArtist ? '#ffffff' : '#fbbf24';
+        btn.addEventListener('click', () => {
+          if (onQuickViewRef.current) onQuickViewRef.current(art);
         });
+        row.appendChild(btn);
 
-        row.appendChild(meta);
-        row.appendChild(viewBtn);
-        list.appendChild(row);
+        popupRoot.appendChild(row);
       });
 
-      if (group.items.length > 4) {
-        const more = document.createElement('div');
-        more.style.fontSize = '10px';
-        more.style.color = '#64748b';
-        more.style.paddingTop = '4px';
-        more.textContent = `+${group.items.length - 4} more in this neighborhood`;
-        list.appendChild(more);
+      marker.bindPopup(popupRoot, { className: 'artisan-osm-popup' });
+    }
+
+    // Customer location marker + optional radius circle
+    if (
+      customerLocation &&
+      typeof customerLocation.lat === 'number' &&
+      typeof customerLocation.lng === 'number'
+    ) {
+      const customerLatLng = [customerLocation.lat, customerLocation.lng];
+      boundsPoints.push(customerLatLng);
+
+      if (isRadiusEnabled) {
+        L.circle(customerLatLng, {
+          radius: radiusKm * 1000,
+          color: isArtist ? '#047857' : '#38bdf8',
+          weight: 2,
+          opacity: 0.85,
+          fillColor: isArtist ? '#10b981' : '#38bdf8',
+          fillOpacity: 0.12
+        }).addTo(layerGroup);
       }
 
-      popupEl.appendChild(list);
-      marker.bindPopup(popupEl, { className: 'artisan-osm-popup' });
-      marker.addTo(artistLayerGroup);
-    });
-
-    if (customerLocation) {
-      boundsPoints.push([customerLocation.lat, customerLocation.lng]);
-
       const customerIcon = L.divIcon({
-        className: '',
+        className: 'artisan-customer-pin',
+        html: `
+          <div style="
+            width:22px;height:22px;border-radius:9999px;
+            background:#0284c7;border:3px solid #ffffff;
+            box-shadow:0 0 0 4px rgba(56,189,248,0.35), 0 4px 12px rgba(2,6,23,0.45);
+          "></div>
+        `,
         iconSize: [22, 22],
-        iconAnchor: [11, 11],
-        popupAnchor: [0, -12],
-        html: `<div style="width:22px;height:22px;border-radius:9999px;background:#0284c7;border:3px solid #ffffff;box-shadow:0 0 0 4px rgba(14,165,233,0.35),0 4px 10px rgba(2,6,23,0.4);"></div>`
+        iconAnchor: [11, 11]
       });
 
-      const customerMarker = L.marker([customerLocation.lat, customerLocation.lng], {
+      const customerMarker = L.marker(customerLatLng, {
         icon: customerIcon,
-        draggable: true,
-        title: 'Drag to move your search center'
-      }).addTo(map);
-
-      const custPopup = document.createElement('div');
-      custPopup.style.fontSize = '12px';
-      custPopup.style.fontWeight = '700';
-      custPopup.style.color = '#0f172a';
-      custPopup.textContent = `Your Search Location (${customerLocation.label || 'Pin'})`;
-      customerMarker.bindPopup(custPopup, { className: 'artisan-osm-popup' });
+        draggable: true
+      }).addTo(layerGroup);
 
       customerMarker.on('dragend', () => {
         const pos = customerMarker.getLatLng();
-        if (onSelectMapPointRef.current && pos) {
-          onSelectMapPointRef.current({ lat: pos.lat, lng: pos.lng });
+        if (onSelectRef.current) {
+          onSelectRef.current({ lat: pos.lat, lng: pos.lng });
         }
       });
 
-      layersRef.current.customerMarker = customerMarker;
+      const customerPopup = document.createElement('div');
+      customerPopup.style.fontFamily = 'system-ui, sans-serif';
+      customerPopup.style.fontSize = '12px';
+      customerPopup.style.fontWeight = '700';
+      customerPopup.style.color = '#0f172a';
+      customerPopup.textContent = `Your Pin: ${customerLocation.label || 'Selected Location'} (drag or click map to move)`;
+      customerMarker.bindPopup(customerPopup, { className: 'artisan-osm-popup' });
+    }
 
-      if (isRadiusEnabled) {
-        const circle = L.circle([customerLocation.lat, customerLocation.lng], {
-          radius: radiusKm * 1000,
-          color: accentHex,
-          weight: 2,
-          opacity: 0.85,
-          fillColor: accentFillHex,
-          fillOpacity: 0.14,
-          interactive: false
-        }).addTo(map);
-        layersRef.current.radiusCircle = circle;
-        map.fitBounds(circle.getBounds(), { padding: [26, 26], maxZoom: 14 });
-      } else {
-        map.setView([customerLocation.lat, customerLocation.lng], Math.max(map.getZoom(), 11));
-      }
+    if (customerLocation && isRadiusEnabled) {
+      const circleBounds = L.latLng(customerLocation.lat, customerLocation.lng).toBounds(
+        radiusKm * 2000
+      );
+      map.fitBounds(circleBounds, { padding: [24, 24], maxZoom: 14 });
     } else if (boundsPoints.length > 1) {
-      map.fitBounds(L.latLngBounds(boundsPoints), { padding: [32, 32], maxZoom: 13 });
+      map.fitBounds(boundsPoints, { padding: [36, 36], maxZoom: 14 });
     } else if (boundsPoints.length === 1) {
       map.setView(boundsPoints[0], 13);
     }
-  }, [isOpen, artworks, customerLocation, isRadiusEnabled, radiusKm, isArtist]);
+  }, [isOpen, geoArtworks, customerLocation, isRadiusEnabled, radiusKm, isArtist]);
 
   const cardSurface = isArtist
-    ? 'bg-white border-stone-200 shadow-stone-900/5'
-    : 'bg-slate-900/90 border-slate-800';
-  const headingText = isArtist ? 'text-stone-900' : 'text-slate-100';
-  const mutedText = isArtist ? 'text-stone-500' : 'text-slate-400';
+    ? 'bg-white border-stone-200 text-stone-900 shadow-stone-900/5'
+    : 'bg-slate-900/90 border-slate-800 text-slate-100';
+  const mutedText = isArtist ? 'text-stone-600' : 'text-slate-400';
   const accentText = isArtist ? 'text-emerald-700' : 'text-amber-400';
-  const toggleBtn = isArtist
+  const secondaryBtn = isArtist
     ? 'bg-[#faf6f0] hover:bg-stone-100 text-stone-800 border-stone-300'
     : 'bg-slate-950 hover:bg-slate-800 text-slate-200 border-slate-700';
 
   return (
-    <div className={`${cardSurface} border rounded-3xl overflow-hidden shadow-xl transition-colors duration-300`}>
-      {/* Compact Collapsible Header Strip */}
-      <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-start sm:items-center gap-3 min-w-0">
+    <div className={`${cardSurface} border rounded-3xl shadow-xl overflow-hidden transition-colors duration-300`}>
+      <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={onToggleOpen}
+          className="flex items-center gap-2.5 text-left group"
+        >
           <div
-            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+            className={`w-8 h-8 rounded-xl flex items-center justify-center border ${
               isArtist
-                ? 'bg-emerald-700/10 border-emerald-700/20 text-emerald-700'
-                : 'bg-amber-400/10 border-amber-400/25 text-amber-400'
+                ? 'bg-emerald-700/10 text-emerald-700 border-emerald-700/25'
+                : 'bg-amber-400/10 text-amber-400 border-amber-400/30'
             }`}
           >
-            <MapIcon className="w-4 h-4" />
+            <MapPin className="w-4 h-4" />
           </div>
-          <div className="min-w-0">
-            <h3 className={`text-sm font-bold ${headingText}`}>OpenStreetMap Neighborhood Discovery</h3>
-            <p className={`text-xs ${mutedText} truncate`}>
-              <span>{mappedArtworks.length} piece(s) across {studioGroupsCount} studio area(s)</span>
-              <span aria-hidden="true"> · </span>
-              <span>
-                {customerLocation
-                  ? isRadiusEnabled
-                    ? `Within ${radiusKm} km of ${customerLocation.label}`
-                    : `Centered at ${customerLocation.label} (all distances)`
-                  : 'Expand to click a map pin or inspect studio neighborhoods'}
+          <div>
+            <div className="text-xs sm:text-sm font-bold flex items-center gap-2">
+              <span>Neighborhood Discovery Map</span>
+              <span
+                className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                  isArtist
+                    ? 'bg-emerald-700/10 text-emerald-800 border-emerald-700/25'
+                    : 'bg-amber-400/10 text-amber-300 border-amber-400/25'
+                }`}
+              >
+                {geoArtworks.length} Studio{geoArtworks.length === 1 ? '' : 's'} Pinned
               </span>
+            </div>
+            <p className={`text-[11px] ${mutedText}`}>
+              {isOpen
+                ? 'Click anywhere on the map (or drag your blue pin) to measure distance from a neighborhood'
+                : 'Expand interactive OpenStreetMap view to explore rough artist neighborhoods & drop a search pin'}
             </p>
           </div>
-        </div>
+        </button>
 
-        <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+        <div className="flex items-center gap-2">
           {customerLocation && onClearLocation && (
             <button
               type="button"
               onClick={onClearLocation}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border flex items-center gap-1 whitespace-nowrap shrink-0 transition ${toggleBtn}`}
-              title="Clear selected customer location"
+              className={`${secondaryBtn} border px-2.5 py-1.5 rounded-xl text-[11px] font-semibold flex items-center gap-1 transition`}
             >
-              <X className="w-3.5 h-3.5" /> Clear Pin
+              <X className="w-3 h-3" /> Clear Pin
             </button>
           )}
           <button
             type="button"
             onClick={onToggleOpen}
-            aria-expanded={isOpen}
-            className={`px-4 py-2 rounded-xl text-xs font-bold border flex items-center gap-1.5 whitespace-nowrap shrink-0 transition ${toggleBtn}`}
+            className={`${secondaryBtn} border px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition`}
           >
-            <span>{isOpen ? 'Hide Map' : 'Show Map'}</span>
-            {isOpen ? (
-              <ChevronUp className={`w-3.5 h-3.5 ${accentText}`} />
-            ) : (
-              <ChevronDown className={`w-3.5 h-3.5 ${accentText}`} />
-            )}
+            <Compass className={`w-3.5 h-3.5 ${accentText}`} />
+            <span>{isOpen ? 'Hide Map' : 'Open Map'}</span>
+            {isOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
         </div>
       </div>
 
-      {/* Expandable Interactive Leaflet Canvas */}
       {isOpen && (
         <div className={`border-t ${isArtist ? 'border-stone-200' : 'border-slate-800'}`}>
           <div
             ref={mapContainerRef}
-            className={`w-full h-[340px] sm:h-[380px] z-0 ${!isArtist ? 'artisan-osm-dark' : ''}`}
+            className={`w-full h-72 sm:h-80 z-10 ${!isArtist ? 'artisan-osm-dark' : ''}`}
           />
           <div
-            className={`px-5 py-2.5 border-t ${
-              isArtist ? 'border-stone-200 bg-[#faf6f0] text-stone-600' : 'border-slate-800 bg-slate-950/70 text-slate-400'
-            } flex flex-wrap items-center justify-between gap-2 text-[11px]`}
+            className={`px-5 py-2.5 text-[11px] flex flex-wrap items-center justify-between gap-2 border-t ${
+              isArtist
+                ? 'bg-[#faf6f0] border-stone-200 text-stone-600'
+                : 'bg-slate-950/70 border-slate-800 text-slate-400'
+            }`}
           >
-            <span className="flex items-center gap-1.5">
-              <LocateFixed className={`w-3.5 h-3.5 ${accentText}`} />
-              Click anywhere on the map or drag the blue pin to set your location · Numbered markers show rough artist neighborhoods
-            </span>
-            <span className="tabular-nums font-medium">
-              OpenStreetMap + Leaflet · No API key required
-            </span>
+            <div className="flex flex-wrap items-center gap-4">
+              <span className="flex items-center gap-1.5">
+                <span
+                  className={`inline-block w-2.5 h-2.5 rounded-full ${
+                    isArtist ? 'bg-emerald-700' : 'bg-amber-400'
+                  }`}
+                />
+                Rough Artist Neighborhood (~275m privacy zone)
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-2.5 rounded-full bg-sky-500 ring-2 ring-sky-400/40" />
+                Your Location Pin
+              </span>
+            </div>
+            {customerLocation && (
+              <span className="flex items-center gap-1 font-medium">
+                <LocateFixed className={`w-3 h-3 ${accentText}`} />
+                {customerLocation.label}
+                {isRadiusEnabled ? ` · ${radiusKm} km radius` : ' · All distances'}
+              </span>
+            )}
           </div>
         </div>
       )}

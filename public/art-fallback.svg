@@ -1,21 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" width="800" height="600" role="img" aria-label="ArtisanHub Artwork Preview">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="800" y2="600" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0f172a"/>
-      <stop offset="50%" stop-color="#1e293b"/>
-      <stop offset="100%" stop-color="#020617"/>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#1e293b" />
     </linearGradient>
-    <radialGradient id="glow" cx="50%" cy="42%" r="48%">
-      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#fbbf24" stop-opacity="0"/>
-    </radialGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#fbbf24" />
+    </linearGradient>
   </defs>
-  <rect width="800" height="600" fill="url(#bg)"/>
-  <rect width="800" height="600" fill="url(#glow)"/>
-  <rect x="260" y="135" width="280" height="240" rx="22" stroke="#fbbf24" stroke-opacity="0.45" stroke-width="3" fill="#0f172a" fill-opacity="0.65"/>
-  <circle cx="345" cy="215" r="24" fill="#fbbf24" fill-opacity="0.8"/>
-  <path d="M285 345L365 255L420 315L465 270L515 345H285Z" fill="#f59e0b" fill-opacity="0.45"/>
-  <path d="M285 345L365 255L420 315L465 270L515 345" stroke="#fcd34d" stroke-width="3" stroke-linejoin="round"/>
-  <text x="400" y="435" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, sans-serif" font-size="24" font-weight="700">ArtisanHub Original</text>
-  <text x="400" y="470" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, sans-serif" font-size="15">Handcrafted Neighborhood Artwork</text>
+  <rect width="800" height="600" fill="url(#bg)" />
+  <circle cx="620" cy="140" r="95" fill="#f59e0b" fill-opacity="0.12" />
+  <path d="M90 470 L285 260 L435 405 L545 305 L710 470 Z" fill="#334155" fill-opacity="0.7" />
+  <path d="M180 470 L345 315 L505 470 Z" fill="url(#accent)" fill-opacity="0.24" />
+  <rect x="290" y="160" width="220" height="150" rx="18" fill="none" stroke="#fbbf24" stroke-opacity="0.45" stroke-width="3" />
+  <circle cx="355" cy="215" r="20" fill="#fbbf24" fill-opacity="0.6" />
+  <text x="400" y="535" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, sans-serif" font-size="22" font-weight="700" letter-spacing="1.5">
+    ARTISANHUB ORIGINAL
+  </text>
 </svg>
