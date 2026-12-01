@@ -3,7 +3,8 @@ import {
   Shield, MapPin, Plus, Phone, User, Gavel, 
   CheckCircle2, Sparkles, Clock, Briefcase,
   Eye, Check, Calendar, LogOut, Database, RefreshCw,
-  ShoppingCart, Trash2, Minus, Zap, Pencil, X, Award
+  ShoppingCart, Trash2, Minus, Zap, Pencil, X, Award,
+  Bookmark, Heart
 } from 'lucide-react';
 import SearchFilterBar from './components/SearchFilterBar';
 import AuthPage from './components/AuthPage';
@@ -12,6 +13,7 @@ import NeighborhoodMapPanel from './components/NeighborhoodMapPanel';
 import CheckoutPage from './components/CheckoutPage';
 import PaymentSuccessPage from './components/PaymentSuccessPage';
 import ArtistPortfolioPage from './components/ArtistPortfolioPage';
+import CollectionsView, { SaveToCollectionModal } from './components/CollectionsView';
 
 // Full-Stack API Endpoint (routes through unified Express server)
 const API_BASE_URL = "/api";
@@ -246,7 +248,19 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(() => {
     try {
       const saved = localStorage.getItem('artisanhub_current_user');
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        const normalizedPhone = String(parsed?.phone || '').replace(/\D/g, '');
+        if (
+          (parsed?.id === 'usr-101' || parsed?.email === 'ananya.buyer@artisanhub.in') &&
+          normalizedPhone.endsWith('9876543210')
+        ) {
+          const sanitized = { ...parsed, phone: '' };
+          localStorage.setItem('artisanhub_current_user', JSON.stringify(sanitized));
+          return sanitized;
+        }
+        return parsed;
+      }
     } catch (e) {
       console.warn('Error reading saved user:', e);
     }
@@ -254,7 +268,7 @@ export default function App() {
       id: 'usr-101',
       name: 'Ananya Sharma',
       role: 'buyer', // 'buyer' or 'artist'
-      phone: '+91 98765 43210',
+      phone: '',
       email: 'ananya.buyer@artisanhub.in',
       isVerified: true,
       location: 'Koramangala, Bengaluru',
@@ -270,7 +284,7 @@ export default function App() {
       return 'artist-portfolio';
     }
     return 'marketplace';
-  }); // 'marketplace' | 'demands' | 'auctions' | 'profile' | 'future' | 'artist-portfolio'
+  }); // 'marketplace' | 'demands' | 'auctions' | 'collections' | 'profile' | 'future' | 'artist-portfolio'
   const [artistPortfolio, setArtistPortfolio] = useState({ artist: null, artworks: [] });
   const [isLoadingPortfolio, setIsLoadingPortfolio] = useState(() => {
     if (typeof window !== 'undefined' && /^\/artist\/([^/]+)/.test(window.location.pathname)) {
@@ -318,6 +332,18 @@ export default function App() {
       return {};
     }
   });
+  const [collections, setCollections] = useState(() => {
+    try {
+      const saved = localStorage.getItem('artisanhub_collections');
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [collectionPickerArt, setCollectionPickerArt] = useState(null);
+  const [activeCollectionId, setActiveCollectionId] = useState(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   // Filter & Search States
   const [searchQuery, setSearchQuery] = useState('');
@@ -406,21 +432,62 @@ export default function App() {
 
   // Toast Notifications
   const [toastMessage, setToastMessage] = useState(null);
+  const toastTimerRef = useRef(null);
 
-  const showNotification = (msg) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 4000);
+  const showNotification = (msg, action = null) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToastMessage(action ? { text: msg, ...action } : { text: msg });
+    toastTimerRef.current = setTimeout(() => setToastMessage(null), action ? 5500 : 4000);
   };
 
   // Helper function to format prices in INR (₹)
   const formatPrice = (price) => `₹${Number(price).toLocaleString('en-IN')}`;
-  const formatPostedDate = (val) => {
-    if (!val) return 'Recent';
-    const d = new Date(val);
-    if (!Number.isNaN(d.getTime()) && String(val).includes('T')) {
-      return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+  const formatRelativeTime = (val, fallbackId = '') => {
+    let parsedMs = null;
+
+    if (val) {
+      const d = new Date(val);
+      if (!Number.isNaN(d.getTime())) {
+        parsedMs = d.getTime();
+      }
     }
-    return String(val);
+
+    if (parsedMs === null && fallbackId) {
+      const idMatch = String(fallbackId).match(/^(?:bid|req)-(\d{12,15})$/);
+      if (idMatch) {
+        const ms = Number(idMatch[1]);
+        if (Number.isFinite(ms)) parsedMs = ms;
+      }
+    }
+
+    if (parsedMs === null) {
+      if (val && String(val).trim() && String(val).trim().toLowerCase() !== 'just now') {
+        return String(val);
+      }
+      return 'Recent';
+    }
+
+    const diffSec = Math.max(0, Math.floor((nowTick - parsedMs) / 1000));
+    if (diffSec < 60) return 'Just now';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin} min${diffMin === 1 ? '' : 's'} ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr} hour${diffHr === 1 ? '' : 's'} ago`;
+
+    const d = new Date(parsedMs);
+    const todayStart = new Date(nowTick);
+    todayStart.setHours(0, 0, 0, 0);
+    const targetStart = new Date(parsedMs);
+    targetStart.setHours(0, 0, 0, 0);
+    const calendarDays = Math.round((todayStart.getTime() - targetStart.getTime()) / 86400000);
+
+    if (calendarDays === 1) {
+      return `Yesterday at ${d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })}`;
+    }
+    if (calendarDays < 7) {
+      return `${calendarDays} days ago`;
+    }
+    return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
   };
 
   // Fetch latest catalog, requests, and auctions directly from MongoDB Atlas
@@ -589,6 +656,36 @@ export default function App() {
     }
   }, []);
 
+  const fetchUserCollections = useCallback((tokenOverride = '') => {
+    fetch(`${API_BASE_URL}/collections`, {
+      credentials: 'include',
+      headers: tokenOverride ? { Authorization: `Bearer ${tokenOverride}` } : {}
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data) return;
+        if (Array.isArray(data.collections) && data.collections.length > 0) {
+          setCollections(data.collections);
+          try {
+            localStorage.setItem('artisanhub_collections', JSON.stringify(data.collections));
+          } catch {}
+        }
+        if (Array.isArray(data.likedArtworkIds) && data.likedArtworkIds.length > 0) {
+          setLikedArtworks((prev) => {
+            const merged = { ...prev };
+            data.likedArtworkIds.forEach((id) => {
+              merged[id] = true;
+            });
+            try {
+              localStorage.setItem('artisanhub_liked_artworks', JSON.stringify(merged));
+            } catch {}
+            return merged;
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   // Fetch initial data and poll db-status until MongoDB Atlas or in-memory store is ready
   useEffect(() => {
     let isMounted = true;
@@ -655,6 +752,7 @@ export default function App() {
               } catch {}
               return merged;
             });
+            fetchUserCollections();
           }
         })
         .catch(() => {});
@@ -699,13 +797,15 @@ export default function App() {
     };
 
     window.addEventListener('popstate', handlePopState);
+    const tickTimer = setInterval(() => setNowTick(Date.now()), 60000);
 
     return () => {
       isMounted = false;
       if (timerId) clearTimeout(timerId);
+      clearInterval(tickTimer);
       window.removeEventListener('popstate', handlePopState);
     };
-  }, [handleOpenArtistPortfolio]);
+  }, [handleOpenArtistPortfolio, fetchUserCollections]);
 
   // Extract distinct artists & categories for filter bar
   const artistsList = Array.from(new Set(products.map(p => p.artist))).filter(Boolean);
@@ -927,6 +1027,7 @@ export default function App() {
     }
     checkDbStatus();
     fetchMarketplaceData();
+    fetchUserCollections(token);
     showNotification(`Welcome, ${userData.name}! Authenticated as ${userData.role === 'artist' ? 'Artisan' : 'Buyer'}.`);
   };
 
@@ -937,6 +1038,8 @@ export default function App() {
     setIsAuthViewOpen(false);
     setIsEditingName(false);
     setIsEditingBio(false);
+    setCollectionPickerArt(null);
+    setActiveCollectionId(null);
     fetch(`${API_BASE_URL}/auth/logout`, {
       method: 'POST',
       credentials: 'include',
@@ -977,37 +1080,166 @@ export default function App() {
     switchRole(newRole);
   };
 
+  // Sync Wishlist & Collections with backend
+  const syncCollectionsToServer = (nextCollections, nextLikedIds, tokenOverride = '') => {
+    const payload = {};
+    if (Array.isArray(nextCollections)) payload.collections = nextCollections;
+    if (Array.isArray(nextLikedIds)) payload.likedArtworkIds = nextLikedIds;
+    fetch(`${API_BASE_URL}/collections`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: {
+        ...getAuthHeaders(),
+        ...(tokenOverride ? { Authorization: `Bearer ${tokenOverride}` } : {})
+      },
+      body: JSON.stringify(payload)
+    }).catch(() => {});
+  };
+
+  const persistCollections = (nextCollections) => {
+    try {
+      localStorage.setItem('artisanhub_collections', JSON.stringify(nextCollections));
+    } catch (e) {
+      console.warn('Failed to persist collections:', e);
+    }
+    syncCollectionsToServer(nextCollections, undefined);
+  };
+
+  const handleCreateCollection = (rawName, initialArtId = null) => {
+    const cleanName = String(rawName || '').trim().slice(0, 60);
+    if (!cleanName) return;
+    const duplicate = collections.find((c) => c.name.trim().toLowerCase() === cleanName.toLowerCase());
+    if (duplicate) {
+      if (initialArtId) {
+        handleToggleArtworkInCollection(duplicate.id, initialArtId);
+      } else {
+        showNotification(`Collection "${duplicate.name}" already exists.`);
+      }
+      return;
+    }
+    const newCol = {
+      id: `col-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      artworkIds: initialArtId ? [String(initialArtId)] : [],
+      createdAt: new Date().toISOString()
+    };
+    const next = [newCol, ...collections];
+    setCollections(next);
+    persistCollections(next);
+    showNotification(
+      initialArtId
+        ? `Created "${cleanName}" and saved artwork!`
+        : `Collection "${cleanName}" created!`
+    );
+  };
+
+  const handleToggleArtworkInCollection = (colId, artId) => {
+    const targetId = String(artId);
+    let addedToName = '';
+    let removedFromName = '';
+    const next = collections.map((col) => {
+      if (col.id !== colId) return col;
+      const ids = Array.isArray(col.artworkIds) ? col.artworkIds.map(String) : [];
+      const exists = ids.includes(targetId);
+      if (exists) {
+        removedFromName = col.name;
+        return { ...col, artworkIds: ids.filter((id) => id !== targetId) };
+      }
+      addedToName = col.name;
+      return { ...col, artworkIds: [targetId, ...ids] };
+    });
+    setCollections(next);
+    persistCollections(next);
+    if (addedToName) {
+      showNotification(`Saved to "${addedToName}"!`);
+    } else if (removedFromName) {
+      showNotification(`Removed from "${removedFromName}".`);
+    }
+  };
+
+  const handleRenameCollection = (colId, nextName) => {
+    const cleanName = String(nextName || '').trim().slice(0, 60);
+    if (!cleanName) return;
+    const next = collections.map((col) => (col.id === colId ? { ...col, name: cleanName } : col));
+    setCollections(next);
+    persistCollections(next);
+    showNotification(`Collection renamed to "${cleanName}".`);
+  };
+
+  const handleDeleteCollection = (colId) => {
+    const target = collections.find((c) => c.id === colId);
+    const next = collections.filter((c) => c.id !== colId);
+    setCollections(next);
+    persistCollections(next);
+    if (activeCollectionId === colId) setActiveCollectionId(null);
+    showNotification(`Deleted collection "${target?.name || 'Collection'}".`);
+  };
+
+  const handleRemoveArtworkFromCollection = (colId, artId) => {
+    const targetId = String(artId);
+    const next = collections.map((col) =>
+      col.id === colId
+        ? { ...col, artworkIds: (col.artworkIds || []).map(String).filter((id) => id !== targetId) }
+        : col
+    );
+    setCollections(next);
+    persistCollections(next);
+    showNotification('Artwork removed from collection.');
+  };
+
+  const savedArtworkIds = new Set(
+    collections.flatMap((c) => (Array.isArray(c.artworkIds) ? c.artworkIds.map(String) : []))
+  );
+  const wishlistCount = new Set([
+    ...Object.keys(likedArtworks).filter((id) => likedArtworks[id]),
+    ...savedArtworkIds
+  ]).size;
+
   // Toggle Artwork Like
-  const handleToggleLike = (artId) => {
-    setLikedArtworks(prev => {
-      const isLiked = !prev[artId];
-      const updatedLikes = { ...prev, [artId]: isLiked };
+  const handleToggleLike = (artId, options = {}) => {
+    const key = String(artId);
+    const isLiked = !likedArtworks[key];
+    const updatedLikes = { ...likedArtworks, [key]: isLiked };
+    setLikedArtworks(updatedLikes);
+    try {
+      localStorage.setItem('artisanhub_liked_artworks', JSON.stringify(updatedLikes));
+    } catch (e) {
+      console.warn(e);
+    }
+
+    const likedIds = Object.keys(updatedLikes).filter((id) => updatedLikes[id]);
+    syncCollectionsToServer(undefined, likedIds);
+
+    fetch(`${API_BASE_URL}/artworks/${key}/like`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ liked: isLiked })
+    }).catch(() => {});
+
+    setProducts(cur => {
+      const nextProducts = cur.map(p => {
+        if (String(p.id || p._id) === key) {
+          return { ...p, likes: Math.max(0, (p.likes || 0) + (isLiked ? 1 : -1)) };
+        }
+        return p;
+      });
       try {
-        localStorage.setItem('artisanhub_liked_artworks', JSON.stringify(updatedLikes));
+        localStorage.setItem('artisanhub_products_cache', JSON.stringify(nextProducts));
       } catch (e) {
         console.warn(e);
       }
-      fetch(`${API_BASE_URL}/artworks/${artId}/like`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ liked: isLiked })
-      }).catch(() => {});
-      setProducts(cur => {
-        const nextProducts = cur.map(p => {
-          if (p.id === artId || p._id === artId) {
-            return { ...p, likes: Math.max(0, (p.likes || 0) + (isLiked ? 1 : -1)) };
-          }
-          return p;
-        });
-        try {
-          localStorage.setItem('artisanhub_products_cache', JSON.stringify(nextProducts));
-        } catch (e) {
-          console.warn(e);
-        }
-        return nextProducts;
-      });
-      return updatedLikes;
+      return nextProducts;
     });
+
+    if (isLiked && !options.silentCollectionHint) {
+      const artObj = options.art || products.find((p) => String(p.id || p._id) === key);
+      if (artObj) {
+        showNotification('Saved to Wishlist & Liked Artworks!', {
+          actionLabel: 'Save to Collection',
+          onAction: () => setCollectionPickerArt(artObj)
+        });
+      }
+    }
   };
 
   // Submit new artwork listing - Persists directly to backend
@@ -1345,6 +1577,58 @@ export default function App() {
     }
   };
 
+  // Demand owner deletes their own open custom demand (before any proposal is accepted)
+  const handleDeleteDemand = async (reqId) => {
+    const targetReq = buyerRequests.find((r) => (r.id || r._id) === reqId);
+    if (!targetReq) return;
+
+    if (!isDemandOwner(targetReq)) {
+      showNotification(
+        `Only ${targetReq.buyerName || 'the patron who posted this demand'} can delete it.`
+      );
+      return;
+    }
+
+    const hasAcceptedBid = (targetReq.bids || []).some((b) => b.status === 'Accepted');
+    if (targetReq.status !== 'open' || hasAcceptedBid) {
+      showNotification('Cannot delete a custom demand after a proposal has been accepted.');
+      return;
+    }
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/custom-requests/${reqId}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: getAuthHeaders()
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (res.status === 401) {
+        setIsAuthenticated(false);
+        showNotification(data.message || 'Please sign in again to delete your custom demand.');
+        return;
+      }
+
+      if (!res.ok) {
+        showNotification(data.message || 'Could not delete custom demand. Please try again.');
+        return;
+      }
+
+      setBuyerRequests((prev) => {
+        const updated = prev.filter((r) => (r.id || r._id) !== reqId);
+        try {
+          localStorage.setItem('artisanhub_requests_cache', JSON.stringify(updated));
+        } catch (e) {
+          console.warn(e);
+        }
+        return updated;
+      });
+      showNotification('Custom demand deleted.');
+    } catch (err) {
+      showNotification(`Network error deleting demand: ${err.message || 'Try again'}`);
+    }
+  };
+
   // Handle Auction Bidding -> Persists to MongoDB Atlas
   const handleAuctionBid = async (aucId, numericBid) => {
     const target = auctions.find(a => (a.id || a._id) === aucId);
@@ -1538,7 +1822,9 @@ export default function App() {
         {toastMessage && (
           <div className="fixed top-5 right-5 z-[100] bg-amber-400 text-slate-950 px-5 py-3 rounded-xl font-bold shadow-2xl flex items-center gap-2.5 animate-bounce border border-amber-300">
             <Sparkles className="w-4 h-4 shrink-0 text-slate-950" />
-            <span className="text-xs sm:text-sm">{toastMessage}</span>
+            <span className="text-xs sm:text-sm">
+              {typeof toastMessage === 'string' ? toastMessage : toastMessage.text}
+            </span>
           </div>
         )}
 
@@ -1687,9 +1973,28 @@ export default function App() {
     <div className={`min-h-screen font-sans antialiased pb-20 transition-colors duration-300 ${theme.page}`}>
       {/* Toast Notification */}
       {toastMessage && (
-        <div className={`fixed top-5 right-5 z-[100] px-5 py-3 rounded-xl font-bold shadow-2xl flex items-center gap-2.5 animate-bounce border ${theme.toast}`}>
+        <div className={`fixed top-5 right-5 z-[100] px-5 py-3 rounded-xl font-bold shadow-2xl flex items-center gap-3 border ${theme.toast}`}>
           <Sparkles className={`w-4 h-4 shrink-0 ${theme.toastIcon}`} />
-          <span className="text-xs sm:text-sm">{toastMessage}</span>
+          <span className="text-xs sm:text-sm">
+            {typeof toastMessage === 'string' ? toastMessage : toastMessage.text}
+          </span>
+          {toastMessage.actionLabel && typeof toastMessage.onAction === 'function' && (
+            <button
+              type="button"
+              onClick={() => {
+                const fn = toastMessage.onAction;
+                setToastMessage(null);
+                fn();
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition shrink-0 ${
+                isArtist
+                  ? 'bg-white/20 hover:bg-white/30 text-white border-white/30'
+                  : 'bg-slate-950/15 hover:bg-slate-950/25 text-slate-950 border-slate-950/25'
+              }`}
+            >
+              {toastMessage.actionLabel}
+            </button>
+          )}
         </div>
       )}
 
@@ -1753,6 +2058,30 @@ export default function App() {
               Live Auctions
             </button>
             <button
+              onClick={() => {
+                navigateToTab('collections');
+                setActiveCollectionId(null);
+              }}
+              className={`px-3 py-1.5 rounded-lg transition-all whitespace-nowrap flex items-center gap-1.5 ${
+                activeTab === 'collections' && !isAuthViewOpen ? theme.navActive : theme.navIdle
+              }`}
+            >
+              <span>Wishlist</span>
+              {wishlistCount > 0 && (
+                <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-full leading-none tabular-nums ${
+                  activeTab === 'collections'
+                    ? isArtist
+                      ? 'bg-white text-emerald-800'
+                      : 'bg-slate-950 text-amber-400'
+                    : isArtist
+                      ? 'bg-emerald-700/15 text-emerald-800'
+                      : 'bg-amber-400/20 text-amber-300'
+                }`}>
+                  {wishlistCount}
+                </span>
+              )}
+            </button>
+            <button
               onClick={() => navigateToTab('profile')}
               className={`px-3 py-1.5 rounded-lg transition-all whitespace-nowrap ${
                 activeTab === 'profile' && !isAuthViewOpen ? theme.navActive : theme.navIdle
@@ -1770,8 +2099,35 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Cart, Persona Toggle, User Info & Sign Out */}
+          {/* Zone 3: Wishlist, Cart, Persona Toggle, User Info & Sign Out */}
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                navigateToTab('collections');
+                setActiveCollectionId(null);
+              }}
+              className={`relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition ${
+                activeTab === 'collections' ? theme.navActive : theme.secondaryBtn
+              }`}
+              title="Wishlist & Saved Collections"
+            >
+              <Bookmark className={`w-4 h-4 ${activeTab === 'collections' ? '' : theme.accentText}`} />
+              {wishlistCount > 0 && (
+                <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-full leading-none tabular-nums ${
+                  activeTab === 'collections'
+                    ? isArtist
+                      ? 'bg-white text-emerald-800'
+                      : 'bg-slate-950 text-amber-400'
+                    : isArtist
+                      ? 'bg-emerald-700 text-white'
+                      : 'bg-amber-400 text-slate-950'
+                }`}>
+                  {wishlistCount}
+                </span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => setIsCartOpen(true)}
@@ -1858,6 +2214,17 @@ export default function App() {
             }`}
           >
             Auctions
+          </button>
+          <button
+            onClick={() => {
+              navigateToTab('collections');
+              setActiveCollectionId(null);
+            }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
+              activeTab === 'collections' && !isAuthViewOpen ? theme.navActive : theme.mobileNavIdle
+            }`}
+          >
+            Wishlist {wishlistCount > 0 ? `(${wishlistCount})` : ''}
           </button>
           <button
             onClick={() => navigateToTab('profile')}
@@ -2125,8 +2492,10 @@ export default function App() {
             <ArtGalleryGrid
               artworks={filteredProducts}
               likedArtworks={likedArtworks}
+              savedArtworkIds={savedArtworkIds}
               cartItems={cartItems}
               onToggleLike={handleToggleLike}
+              onSaveToCollection={(art) => setCollectionPickerArt(art)}
               onQuickView={(art) => setQuickViewProduct(art)}
               onSelectArtist={handleOpenArtistPortfolio}
               onInquire={(art) => showNotification(`Contact request initiated for artist ${art.artist}!`)}
@@ -2232,7 +2601,7 @@ export default function App() {
                           <span>·</span>
                           <MapPin className={`w-3.5 h-3.5 ${theme.accentText}`} /> {req.location}
                           <span>·</span>
-                          <span>{formatPostedDate(req.createdAt)}</span>
+                          <span>{formatRelativeTime(req.createdAt, req.id || req._id)}</span>
                         </p>
                       </div>
 
@@ -2261,14 +2630,31 @@ export default function App() {
                         </span>
                       </div>
 
-                      {isArtist && !isOwner && isOpen && (
-                        <button
-                          onClick={() => setActiveBidModalItem(req)}
-                          className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${theme.accentBtn}`}
-                        >
-                          <Gavel className="w-3.5 h-3.5" /> Submit Price Proposal
-                        </button>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isOwner && isOpen && !(req.bids || []).some((b) => b.status === 'Accepted') && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteDemand(req.id || req._id)}
+                            className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 ${
+                              isArtist
+                                ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-300'
+                                : 'bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border-rose-500/30'
+                            }`}
+                            title="Delete your custom demand before accepting any proposal"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> Delete Demand
+                          </button>
+                        )}
+
+                        {isArtist && !isOwner && isOpen && (
+                          <button
+                            onClick={() => setActiveBidModalItem(req)}
+                            className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${theme.accentBtn}`}
+                          >
+                            <Gavel className="w-3.5 h-3.5" /> Submit Price Proposal
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     {/* BIDDING TIMELINE VIEW */}
@@ -2321,7 +2707,9 @@ export default function App() {
                                             </span>
                                           )}
                                         </div>
-                                        <div className={`text-[10px] ${theme.mutedText}`}>{bid.timestamp || 'Recent proposal'}</div>
+                                        <div className={`text-[10px] ${theme.mutedText}`}>
+                                          {formatRelativeTime(bid.createdAt || bid.timestamp, bidId)}
+                                        </div>
                                       </div>
                                     </div>
 
@@ -2864,6 +3252,29 @@ export default function App() {
           </div>
         )}
 
+        {/* ================= TAB 3B: WISHLIST & COLLECTIONS ================= */}
+        {activeTab === 'collections' && (
+          <CollectionsView
+            products={products}
+            likedArtworks={likedArtworks}
+            collections={collections}
+            activeCollectionId={activeCollectionId}
+            setActiveCollectionId={setActiveCollectionId}
+            onCreateCollection={handleCreateCollection}
+            onRenameCollection={handleRenameCollection}
+            onDeleteCollection={handleDeleteCollection}
+            onRemoveArtworkFromCollection={handleRemoveArtworkFromCollection}
+            onToggleLike={handleToggleLike}
+            onOpenCollectionPicker={(art) => setCollectionPickerArt(art)}
+            onQuickView={(art) => setQuickViewProduct(art)}
+            onAddToCart={handleAddToCart}
+            onBuyNow={handleBuyNow}
+            onExploreGallery={() => navigateToTab('marketplace')}
+            isArtist={isArtist}
+            theme={theme}
+          />
+        )}
+
         {/* ================= PAGE: ARTIST PORTFOLIO ================= */}
         {activeTab === 'artist-portfolio' && (
           <ArtistPortfolioPage
@@ -2873,8 +3284,10 @@ export default function App() {
             error={portfolioError}
             onBack={() => navigateToTab('marketplace')}
             likedArtworks={likedArtworks}
+            savedArtworkIds={savedArtworkIds}
             cartItems={cartItems}
             onToggleLike={handleToggleLike}
+            onSaveToCollection={(art) => setCollectionPickerArt(art)}
             onQuickView={(art) => setQuickViewProduct(art)}
             onInquire={(target) => showNotification(`Contact request initiated for artist ${target.artist}!`)}
             onAddToCart={handleAddToCart}
@@ -2989,7 +3402,36 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleToggleLike(quickViewProduct.id || quickViewProduct._id, { art: quickViewProduct })}
+                  className={`flex-1 py-2 rounded-xl text-xs font-bold border transition flex items-center justify-center gap-1.5 ${
+                    likedArtworks[quickViewProduct.id || quickViewProduct._id]
+                      ? isArtist
+                        ? 'bg-rose-50 text-rose-700 border-rose-300'
+                        : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                      : theme.secondaryBtn
+                  }`}
+                >
+                  <Heart className={`w-3.5 h-3.5 ${likedArtworks[quickViewProduct.id || quickViewProduct._id] ? 'fill-rose-500 text-rose-500' : ''}`} />
+                  {likedArtworks[quickViewProduct.id || quickViewProduct._id] ? 'Liked in Wishlist' : 'Like & Wishlist'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCollectionPickerArt(quickViewProduct)}
+                  className={`flex-1 py-2 rounded-xl text-xs font-bold border transition flex items-center justify-center gap-1.5 ${
+                    savedArtworkIds.has(String(quickViewProduct.id || quickViewProduct._id))
+                      ? theme.accentTag
+                      : theme.secondaryBtn
+                  }`}
+                >
+                  <Bookmark className={`w-3.5 h-3.5 ${savedArtworkIds.has(String(quickViewProduct.id || quickViewProduct._id)) ? 'fill-current' : theme.accentText}`} />
+                  {savedArtworkIds.has(String(quickViewProduct.id || quickViewProduct._id)) ? 'Saved in Collection' : 'Save to Collection'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
                 <button
                   onClick={() => {
                     const target = quickViewProduct;
@@ -3479,7 +3921,8 @@ export default function App() {
                 <div className="flex gap-2">
                   <input
                     type="tel"
-                    value={loginPhone || currentUser.phone}
+                    placeholder="+91 9XXXXXXXXX"
+                    value={loginPhone || currentUser.phone || ''}
                     onChange={e => setLoginPhone(e.target.value)}
                     className={`flex-1 border rounded-xl px-3 py-2 text-xs focus:outline-none ${theme.input}`}
                   />
@@ -3538,6 +3981,22 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* ================= MODAL: SAVE TO COLLECTION PICKER ================= */}
+      {collectionPickerArt && (
+        <SaveToCollectionModal
+          artwork={collectionPickerArt}
+          collections={collections}
+          isLiked={!!likedArtworks[String(collectionPickerArt.id || collectionPickerArt._id)]}
+          onToggleLike={handleToggleLike}
+          onToggleArtworkInCollection={handleToggleArtworkInCollection}
+          onCreateCollection={handleCreateCollection}
+          onClose={() => setCollectionPickerArt(null)}
+          products={products}
+          isArtist={isArtist}
+          theme={theme}
+        />
       )}
 
       {/* FOOTER */}

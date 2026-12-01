@@ -16,7 +16,16 @@ const userSchema = new mongoose.Schema(
     bio: { type: String, default: '' },
     specialization: { type: String, default: 'Fine Arts' },
     profileImage: { type: String, default: '' },
-    isVerified: { type: Boolean, default: true }
+    isVerified: { type: Boolean, default: true },
+    likedArtworkIds: [{ type: String }],
+    collections: [
+      {
+        id: { type: String, required: true },
+        name: { type: String, required: true },
+        artworkIds: [{ type: String }],
+        createdAt: { type: Date, default: Date.now }
+      }
+    ]
   },
   { timestamps: true }
 );
@@ -67,7 +76,8 @@ const customRequestSchema = new mongoose.Schema(
         daysEst: Number,
         proposal: String,
         status: { type: String, default: 'Pending' },
-        timestamp: { type: String, default: 'Just now' }
+        timestamp: { type: String, default: '' },
+        createdAt: { type: Date, default: Date.now }
       }
     ]
   },

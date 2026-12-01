@@ -19,8 +19,10 @@ export default function ArtistPortfolioPage({
   error = '',
   onBack,
   likedArtworks = {},
+  savedArtworkIds = new Set(),
   cartItems = [],
   onToggleLike,
+  onSaveToCollection,
   onQuickView,
   onInquire,
   onAddToCart,
@@ -262,8 +264,10 @@ export default function ArtistPortfolioPage({
           <ArtGalleryGrid
             artworks={artworks}
             likedArtworks={likedArtworks}
+            savedArtworkIds={savedArtworkIds}
             cartItems={cartItems}
             onToggleLike={onToggleLike}
+            onSaveToCollection={onSaveToCollection}
             onQuickView={onQuickView}
             onInquire={onInquire}
             onAddToCart={onAddToCart}

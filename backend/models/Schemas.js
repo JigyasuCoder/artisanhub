@@ -15,7 +15,14 @@ const userSchema = new mongoose.Schema({
   bio: { type: String, default: '' },
   specialization: { type: String, default: 'Fine Arts' },
   profileImage: { type: String, default: '' },
-  isVerified: { type: Boolean, default: true }
+  isVerified: { type: Boolean, default: true },
+  likedArtworkIds: [{ type: String }],
+  collections: [{
+    id: { type: String, required: true },
+    name: { type: String, required: true },
+    artworkIds: [{ type: String }],
+    createdAt: { type: Date, default: Date.now }
+  }]
 }, { timestamps: true });
 
 // Artwork Schema
@@ -41,6 +48,7 @@ const artworkSchema = new mongoose.Schema({
 
 // Custom Demand Request Schema
 const customRequestSchema = new mongoose.Schema({
+  buyerId: { type: String, default: '' },
   buyerName: { type: String, required: true },
   title: { type: String, required: true },
   category: { type: String, default: 'Modern Art' },
@@ -52,12 +60,14 @@ const customRequestSchema = new mongoose.Schema({
   status: { type: String, default: 'open' },
   bids: [{
     id: String,
+    artistId: { type: String, default: '' },
     artistName: String,
     amount: Number,
     daysEst: Number,
     proposal: String,
     status: { type: String, default: 'Pending' },
-    timestamp: { type: String, default: 'Just now' }
+    timestamp: { type: String, default: '' },
+    createdAt: { type: Date, default: Date.now }
   }]
 }, { timestamps: true });
 

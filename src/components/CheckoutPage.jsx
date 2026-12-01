@@ -48,7 +48,7 @@ export default function CheckoutPage({
   const [shippingAddress, setShippingAddress] = useState(
     currentUser?.location || 'Koramangala 4th Block, Bengaluru'
   );
-  const [buyerPhone, setBuyerPhone] = useState(currentUser?.phone || '+91 98765 43210');
+  const [buyerPhone, setBuyerPhone] = useState(currentUser?.phone || '');
   const [orderNote, setOrderNote] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
@@ -345,6 +345,7 @@ export default function CheckoutPage({
                   <input
                     type="tel"
                     required
+                    placeholder="+91 9XXXXXXXXX"
                     value={buyerPhone}
                     onChange={(e) => setBuyerPhone(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-slate-200 focus:outline-none focus:border-amber-400 font-mono"

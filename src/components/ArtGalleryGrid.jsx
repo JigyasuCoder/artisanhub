@@ -1,11 +1,13 @@
 import React from 'react';
-import { MapPin, Heart, Eye, Phone, Sparkles, Filter, ShoppingCart, Zap, Check, Navigation } from 'lucide-react';
+import { MapPin, Heart, Bookmark, Eye, Phone, Sparkles, Filter, ShoppingCart, Zap, Check, Navigation } from 'lucide-react';
 
 export default function ArtGalleryGrid({
   artworks = [],
   likedArtworks = {},
+  savedArtworkIds = new Set(),
   cartItems = [],
   onToggleLike,
+  onSaveToCollection,
   onQuickView,
   onInquire,
   onAddToCart,
@@ -90,6 +92,7 @@ export default function ArtGalleryGrid({
       {artworks.map((art) => {
         const artId = art.id || art._id;
         const isLiked = !!likedArtworks[artId];
+        const isSaved = savedArtworkIds instanceof Set ? savedArtworkIds.has(String(artId)) : false;
         const cartQty = getCartQty(artId);
         const hasDistance = typeof art.distanceKm === 'number' && Number.isFinite(art.distanceKm);
         return (
@@ -130,22 +133,44 @@ export default function ArtGalleryGrid({
                   <span className="truncate max-w-[140px]">{art.location}</span>
                 </div>
 
-                {/* Top Right: Glassmorphic Like Button */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (onToggleLike) onToggleLike(artId);
-                  }}
-                  className={`absolute top-3.5 right-3.5 backdrop-blur-md p-2.5 rounded-xl border transition-all duration-200 shadow-lg ${
-                    isLiked
-                      ? 'bg-rose-500/25 text-rose-400 border-rose-500/40 scale-105'
-                      : 'bg-slate-950/75 text-slate-200 border-white/15 hover:text-white hover:bg-slate-900/90'
-                  }`}
-                  title={isLiked ? 'Unlike' : 'Appreciate artwork'}
-                >
-                  <Heart className={`w-3.5 h-3.5 ${isLiked ? 'fill-rose-500 text-rose-500' : ''}`} />
-                </button>
+                {/* Top Right: Glassmorphic Save to Collection & Like Buttons */}
+                <div className="absolute top-3.5 right-3.5 flex items-center gap-1.5">
+                  {onSaveToCollection && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSaveToCollection(art);
+                      }}
+                      className={`backdrop-blur-md p-2.5 rounded-xl border transition-all duration-200 shadow-lg ${
+                        isSaved
+                          ? isArtist
+                            ? 'bg-emerald-700/85 text-white border-emerald-400/50 scale-105'
+                            : 'bg-amber-400/90 text-slate-950 border-amber-300 scale-105'
+                          : 'bg-slate-950/75 text-slate-200 border-white/15 hover:text-white hover:bg-slate-900/90'
+                      }`}
+                      title={isSaved ? 'Saved in collection (Manage)' : 'Save to Collection'}
+                    >
+                      <Bookmark className={`w-3.5 h-3.5 ${isSaved ? 'fill-current' : ''}`} />
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (onToggleLike) onToggleLike(artId, { art });
+                    }}
+                    className={`backdrop-blur-md p-2.5 rounded-xl border transition-all duration-200 shadow-lg ${
+                      isLiked
+                        ? 'bg-rose-500/25 text-rose-400 border-rose-500/40 scale-105'
+                        : 'bg-slate-950/75 text-slate-200 border-white/15 hover:text-white hover:bg-slate-900/90'
+                    }`}
+                    title={isLiked ? 'Unlike' : 'Like & add to Wishlist'}
+                  >
+                    <Heart className={`w-3.5 h-3.5 ${isLiked ? 'fill-rose-500 text-rose-500' : ''}`} />
+                  </button>
+                </div>
 
                 {/* Featured Badge if applicable */}
                 {art.featured && (

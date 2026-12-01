@@ -668,7 +668,7 @@ export default function AuthPage({ onAuthSuccess, onCancel, currentRole = 'buyer
         }
       } catch (err) {
         const isDemoMatch = 
-          ((payload.phone === '+91 98765 43210' || payload.email === 'ananya.buyer@artisanhub.in') && role === 'buyer' && (password === 'buyer123' || password === 'demo123')) ||
+          (payload.email === 'ananya.buyer@artisanhub.in' && role === 'buyer' && (password === 'buyer123' || password === 'demo123')) ||
           ((payload.phone === '+91 98450 11223' || payload.email === 'rohan.artist@artisanhub.in') && role === 'artist' && (password === 'artist123' || password === 'demo123'));
 
         if (isDemoMatch) {
@@ -692,7 +692,7 @@ export default function AuthPage({ onAuthSuccess, onCancel, currentRole = 'buyer
       id: demoRole === 'artist' ? 'usr-art-1' : 'usr-101',
       name: demoRole === 'artist' ? 'Rohan Verma' : 'Ananya Sharma',
       role: demoRole,
-      phone: demoRole === 'artist' ? '+91 98450 11223' : '+91 98765 43210',
+      phone: demoRole === 'artist' ? '+91 98450 11223' : '',
       email: demoRole === 'artist' ? 'rohan.artist@artisanhub.in' : 'ananya.buyer@artisanhub.in',
       location: demoRole === 'artist' ? 'Indiranagar, Bengaluru' : 'Koramangala, Bengaluru',
       specialization: demoRole === 'artist' ? 'Oil Painting & Palette Knife' : 'Art Collector',
@@ -981,7 +981,7 @@ export default function AuthPage({ onAuthSuccess, onCancel, currentRole = 'buyer
                     <input
                       type="tel"
                       required
-                      placeholder="+91 98765 43210"
+                      placeholder="+91 9XXXXXXXXX"
                       value={phone}
                       onChange={(e) => {
                         setPhone(e.target.value);
@@ -1221,13 +1221,19 @@ export default function AuthPage({ onAuthSuccess, onCancel, currentRole = 'buyer
               <input
                 type={showPassword ? 'text' : 'password'}
                 required
-                placeholder={authMode === 'reset' ? 'Enter or generate new password' : 'Enter or generate secure password'}
+                placeholder={
+                  authMode === 'signin'
+                    ? 'Enter your password'
+                    : authMode === 'reset'
+                      ? 'Enter or generate new password'
+                      : 'Enter or generate secure password'
+                }
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-10 pr-24 py-2.5 text-xs sm:text-sm text-slate-200 font-mono focus:outline-none focus:border-amber-400"
               />
               <div className="absolute right-2 top-2 flex items-center gap-1">
-                {password && (
+                {(authMode === 'register' || authMode === 'reset') && password && (
                   <button
                     type="button"
                     onClick={handleCopyPassword}
@@ -1262,8 +1268,8 @@ export default function AuthPage({ onAuthSuccess, onCancel, currentRole = 'buyer
               </div>
             )}
 
-            {/* Password Strength Meter */}
-            {password && (
+            {/* Password Strength Meter (only shown when creating or resetting password) */}
+            {(authMode === 'register' || authMode === 'reset') && password && (
               <div className="space-y-1 pt-1">
                 <div className="flex justify-between items-center text-[11px]">
                   <span className="text-slate-500">Security Strength:</span>

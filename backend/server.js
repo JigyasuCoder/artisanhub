@@ -282,7 +282,7 @@ app.post('/api/auth/login', async (req, res) => {
     const cleanPh = phone ? phone.trim() : '';
 
     // Demo account matching
-    const isDemoBuyer = (cleanDigits(cleanPh) === '9876543210' || normEmail === 'ananya.buyer@artisanhub.in') && (password === 'buyer123' || password === 'demo123');
+    const isDemoBuyer = normEmail === 'ananya.buyer@artisanhub.in' && (password === 'buyer123' || password === 'demo123');
     const isDemoArtist = (cleanDigits(cleanPh) === '9845011223' || normEmail === 'rohan.artist@artisanhub.in') && (password === 'artist123' || password === 'demo123');
 
     if (isDemoBuyer || isDemoArtist) {
@@ -291,7 +291,7 @@ app.post('/api/auth/login', async (req, res) => {
         id: demoRole === 'artist' ? 'usr-art-1' : 'usr-101',
         name: demoRole === 'artist' ? 'Rohan Verma' : 'Ananya Sharma',
         role: demoRole,
-        phone: demoRole === 'artist' ? '+91 98450 11223' : '+91 98765 43210',
+        phone: demoRole === 'artist' ? '+91 98450 11223' : '',
         email: demoRole === 'artist' ? 'rohan.artist@artisanhub.in' : 'ananya.buyer@artisanhub.in',
         location: demoRole === 'artist' ? 'Indiranagar, Bengaluru' : 'Koramangala, Bengaluru',
         isVerified: true

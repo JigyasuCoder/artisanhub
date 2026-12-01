@@ -681,6 +681,15 @@ interface MemUser {
   specialization: string;
   profileImage?: string;
   isVerified: boolean;
+  likedArtworkIds?: string[];
+  collections?: Array<{ id: string; name: string; artworkIds: string[]; createdAt: string }>;
+}
+
+interface StoredCollection {
+  id: string;
+  name: string;
+  artworkIds: string[];
+  createdAt: string;
 }
 
 const demoProfileOverrides = new Map<
@@ -688,6 +697,7 @@ const demoProfileOverrides = new Map<
   { name?: string; bio?: string; specialization?: string; location?: string; roughLat?: number | null; roughLng?: number | null }
 >();
 const demoPasswordOverrides = new Map<string, string>();
+const demoCollectionsStore = new Map<string, { collections: StoredCollection[]; likedArtworkIds: string[] }>();
 const consumedOtpTokens = new Map<string, number>();
 
 function isOtpTokenConsumed(jti?: string): boolean {
@@ -1454,7 +1464,7 @@ app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
 
     const isDemoBuyer =
       (!targetRole || targetRole === 'buyer') &&
-      ((cleanPh && cleanDigits(cleanPh).endsWith('9876543210')) || normEmail === 'ananya.buyer@artisanhub.in');
+      normEmail === 'ananya.buyer@artisanhub.in';
     const isDemoArtist =
       (!targetRole || targetRole === 'artist') &&
       ((cleanPh && cleanDigits(cleanPh).endsWith('9845011223')) || normEmail === 'rohan.artist@artisanhub.in');
@@ -1553,7 +1563,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     const normEmail = email ? normalizeEmail(email) : '';
     const cleanPh = phone ? phone.trim() : '';
 
-    const demoBuyerTarget = cleanDigits(cleanPh) === '9876543210' || normEmail === 'ananya.buyer@artisanhub.in';
+    const demoBuyerTarget = normEmail === 'ananya.buyer@artisanhub.in';
     const demoArtistTarget = cleanDigits(cleanPh) === '9845011223' || normEmail === 'rohan.artist@artisanhub.in';
     const buyerResetHash = demoPasswordOverrides.get('usr-101');
     const artistResetHash = demoPasswordOverrides.get('usr-art-1');
@@ -1577,7 +1587,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         id: demoId,
         name: demoOverride?.name || (demoRole === 'artist' ? 'Rohan Verma' : 'Ananya Sharma'),
         role: demoRole,
-        phone: demoRole === 'artist' ? '+91 98450 11223' : '+91 98765 43210',
+        phone: demoRole === 'artist' ? '+91 98450 11223' : '',
         email: demoRole === 'artist' ? 'rohan.artist@artisanhub.in' : 'ananya.buyer@artisanhub.in',
         location: demoOverride?.location || (demoRole === 'artist' ? 'Indiranagar, Bengaluru' : 'Koramangala, Bengaluru'),
         specialization:
@@ -1794,6 +1804,161 @@ app.patch('/api/auth/profile', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     return res.status(500).json({ message: err.message || 'Failed to update profile' });
+  }
+});
+
+// ==================== WISHLIST & COLLECTIONS ROUTES ====================
+
+function sanitizeCollectionsPayload(rawCollections: unknown): StoredCollection[] {
+  if (!Array.isArray(rawCollections)) return [];
+  const seenIds = new Set<string>();
+  const cleaned: StoredCollection[] = [];
+  for (const item of rawCollections.slice(0, 50)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 80) : '';
+    const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 60) : '';
+    if (!id || !name || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const rawArtIds = Array.isArray(obj.artworkIds) ? obj.artworkIds : [];
+    const artworkIds = Array.from(
+      new Set(
+        rawArtIds
+          .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+          .map((a) => a.trim().slice(0, 80))
+      )
+    ).slice(0, 300);
+    const createdAtRaw = typeof obj.createdAt === 'string' ? new Date(obj.createdAt) : null;
+    const createdAt =
+      createdAtRaw && !Number.isNaN(createdAtRaw.getTime())
+        ? createdAtRaw.toISOString()
+        : new Date().toISOString();
+    cleaned.push({ id, name, artworkIds, createdAt });
+  }
+  return cleaned;
+}
+
+function sanitizeLikedArtworkIds(rawIds: unknown): string[] {
+  if (!Array.isArray(rawIds)) return [];
+  return Array.from(
+    new Set(
+      rawIds
+        .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+        .map((a) => a.trim().slice(0, 80))
+    )
+  ).slice(0, 500);
+}
+
+app.get('/api/collections', async (req: Request, res: Response) => {
+  try {
+    const authUser = await getAuthenticatedUser(req);
+    if (!authUser) {
+      return res.status(401).json({ message: 'Please sign in to view your collections.' });
+    }
+
+    if (authUser.id === 'usr-101' || authUser.id === 'usr-art-1') {
+      const stored = demoCollectionsStore.get(authUser.id);
+      return res.json({
+        collections: stored?.collections || [],
+        likedArtworkIds: stored?.likedArtworkIds || []
+      });
+    }
+
+    const ready = await ensureMongoReady();
+    if (!ready) {
+      const memUser = memStore.users.find((u) => String(u.id) === authUser.id);
+      return res.json({
+        collections: memUser?.collections || [],
+        likedArtworkIds: memUser?.likedArtworkIds || []
+      });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(authUser.id)) {
+      return res.json({ collections: [], likedArtworkIds: [] });
+    }
+
+    const user = await User.findById(authUser.id).select('collections likedArtworkIds');
+    const collections = Array.isArray(user?.collections)
+      ? user.collections.map((c: any) => ({
+          id: String(c.id || c._id || ''),
+          name: String(c.name || ''),
+          artworkIds: Array.isArray(c.artworkIds) ? c.artworkIds.map(String) : [],
+          createdAt: c.createdAt ? new Date(c.createdAt).toISOString() : new Date().toISOString()
+        }))
+      : [];
+    const likedArtworkIds = Array.isArray(user?.likedArtworkIds)
+      ? user.likedArtworkIds.map(String)
+      : [];
+
+    return res.json({ collections, likedArtworkIds });
+  } catch (err: any) {
+    return res.status(500).json({ message: err?.message || 'Failed to load collections.' });
+  }
+});
+
+app.put('/api/collections', async (req: Request, res: Response) => {
+  try {
+    const authUser = await getAuthenticatedUser(req);
+    if (!authUser) {
+      return res.status(401).json({ message: 'Please sign in to save your collections.' });
+    }
+
+    const hasCollections = Array.isArray(req.body?.collections);
+    const hasLikedIds = Array.isArray(req.body?.likedArtworkIds);
+    if (!hasCollections && !hasLikedIds) {
+      return res.status(400).json({ message: 'Provide collections or likedArtworkIds array.' });
+    }
+
+    const sanitizedCollections = hasCollections
+      ? sanitizeCollectionsPayload(req.body.collections)
+      : undefined;
+    const sanitizedLikedIds = hasLikedIds
+      ? sanitizeLikedArtworkIds(req.body.likedArtworkIds)
+      : undefined;
+
+    if (authUser.id === 'usr-101' || authUser.id === 'usr-art-1') {
+      const prev = demoCollectionsStore.get(authUser.id) || { collections: [], likedArtworkIds: [] };
+      const next = {
+        collections: sanitizedCollections ?? prev.collections,
+        likedArtworkIds: sanitizedLikedIds ?? prev.likedArtworkIds
+      };
+      demoCollectionsStore.set(authUser.id, next);
+      return res.json(next);
+    }
+
+    const ready = await ensureMongoReady();
+    if (!ready) {
+      const memUser = memStore.users.find((u) => String(u.id) === authUser.id);
+      if (memUser) {
+        if (sanitizedCollections !== undefined) memUser.collections = sanitizedCollections;
+        if (sanitizedLikedIds !== undefined) memUser.likedArtworkIds = sanitizedLikedIds;
+      }
+      return res.json({
+        collections: sanitizedCollections ?? memUser?.collections ?? [],
+        likedArtworkIds: sanitizedLikedIds ?? memUser?.likedArtworkIds ?? []
+      });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(authUser.id)) {
+      return res.status(400).json({ message: 'Invalid user ID' });
+    }
+
+    const updateSet: Record<string, unknown> = {};
+    if (sanitizedCollections !== undefined) updateSet.collections = sanitizedCollections;
+    if (sanitizedLikedIds !== undefined) updateSet.likedArtworkIds = sanitizedLikedIds;
+
+    const updated = await User.findByIdAndUpdate(
+      authUser.id,
+      { $set: updateSet },
+      { new: true }
+    ).select('collections likedArtworkIds');
+
+    return res.json({
+      collections: Array.isArray(updated?.collections) ? updated.collections : sanitizedCollections || [],
+      likedArtworkIds: Array.isArray(updated?.likedArtworkIds) ? updated.likedArtworkIds : sanitizedLikedIds || []
+    });
+  } catch (err: any) {
+    return res.status(500).json({ message: err?.message || 'Failed to save collections.' });
   }
 });
 
@@ -2247,6 +2412,32 @@ app.get('/api/artists/:id', async (req: Request, res: Response) => {
 
 // ==================== CUSTOM DEMANDS & BIDS ====================
 
+function normalizeBidForResponse(rawBid: any) {
+  const b = typeof rawBid?.toObject === 'function' ? rawBid.toObject() : { ...rawBid };
+  let createdAtIso = '';
+  if (b.createdAt) {
+    const d = new Date(b.createdAt);
+    if (!Number.isNaN(d.getTime())) createdAtIso = d.toISOString();
+  }
+  if (!createdAtIso && b.timestamp && String(b.timestamp).includes('T')) {
+    const d = new Date(b.timestamp);
+    if (!Number.isNaN(d.getTime())) createdAtIso = d.toISOString();
+  }
+  if (!createdAtIso && typeof b.id === 'string') {
+    const m = b.id.match(/^bid-(\d{12,15})$/);
+    if (m) {
+      const d = new Date(Number(m[1]));
+      if (!Number.isNaN(d.getTime())) createdAtIso = d.toISOString();
+    }
+  }
+  return {
+    ...b,
+    id: b.id || (b._id ? String(b._id) : ''),
+    createdAt: createdAtIso || undefined,
+    timestamp: createdAtIso || (b.timestamp && b.timestamp !== 'Just now' ? b.timestamp : '')
+  };
+}
+
 app.get('/api/custom-requests', async (_req: Request, res: Response) => {
   try {
     const ready = await ensureMongoReady();
@@ -2254,7 +2445,12 @@ app.get('/api/custom-requests', async (_req: Request, res: Response) => {
       if (MONGO_URI) {
         return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
       }
-      return res.json(memStore.requests);
+      return res.json(
+        memStore.requests.map((r) => ({
+          ...r,
+          bids: (r.bids || []).map(normalizeBidForResponse)
+        }))
+      );
     }
 
     let requests = await CustomRequest.find().sort({ createdAt: -1 });
@@ -2276,7 +2472,7 @@ app.get('/api/custom-requests', async (_req: Request, res: Response) => {
       description: r.description,
       location: r.location,
       status: r.status,
-      bids: r.bids || [],
+      bids: (r.bids || []).map(normalizeBidForResponse),
       createdAt: r.createdAt
     }));
     return res.json(mapped);
@@ -2286,7 +2482,12 @@ app.get('/api/custom-requests', async (_req: Request, res: Response) => {
       return res.status(503).json({ message: 'Failed to load custom requests from MongoDB Atlas.' });
     }
     console.warn('Fetch custom requests fallback to in-memory:', err?.message || err);
-    return res.json(memStore.requests);
+    return res.json(
+      memStore.requests.map((r) => ({
+        ...r,
+        bids: (r.bids || []).map(normalizeBidForResponse)
+      }))
+    );
   }
 });
 
@@ -2374,6 +2575,7 @@ app.post('/api/bids', async (req: Request, res: Response) => {
     if (!Number(amount) || Number(amount) <= 0 || !Number(daysEst) || Number(daysEst) <= 0) {
       return res.status(400).json({ message: 'Valid bid amount and estimated days are required' });
     }
+    const nowIso = new Date().toISOString();
     const bidObj = {
       id: `bid-${Date.now()}`,
       artistId: String(authUser.id),
@@ -2382,7 +2584,8 @@ app.post('/api/bids', async (req: Request, res: Response) => {
       daysEst: Number(daysEst),
       proposal: typeof proposal === 'string' ? proposal.trim() : '',
       status: 'Pending',
-      timestamp: 'Just now'
+      timestamp: nowIso,
+      createdAt: nowIso
     };
 
     const ready = await ensureMongoReady();
@@ -2601,6 +2804,77 @@ app.delete('/api/custom-requests/:reqId/bids/:bidId', async (req: Request, res: 
     return res.json({ ok: true, bids: customReq.bids });
   } catch (err: any) {
     return res.status(400).json({ message: err.message || 'Failed to delete bid.' });
+  }
+});
+
+app.delete('/api/custom-requests/:reqId', async (req: Request, res: Response) => {
+  try {
+    const authUser = await getAuthenticatedUser(req);
+    if (!authUser) {
+      return res.status(401).json({ message: 'Please sign in to delete a custom demand.' });
+    }
+
+    const { reqId } = req.params;
+    const isPosterOfDemand = (customReq: { buyerId?: string; buyerName?: string }) => {
+      if (customReq.buyerId && String(customReq.buyerId).trim()) {
+        return String(customReq.buyerId).trim() === String(authUser.id).trim();
+      }
+      return (
+        Boolean(customReq.buyerName && authUser.name) &&
+        customReq.buyerName!.trim().toLowerCase() === authUser.name.trim().toLowerCase()
+      );
+    };
+
+    const ready = await ensureMongoReady();
+    if (!ready) {
+      if (MONGO_URI) {
+        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
+      }
+      const idx = memStore.requests.findIndex((r) => r.id === reqId || r._id === reqId);
+      if (idx === -1) return res.status(404).json({ message: 'Custom demand not found' });
+
+      const customReq = memStore.requests[idx];
+      if (!isPosterOfDemand(customReq)) {
+        return res.status(403).json({
+          message: `Only ${customReq.buyerName || 'the patron who posted this demand'} can delete it.`
+        });
+      }
+
+      const hasAcceptedBid = (customReq.bids || []).some((b: any) => b.status === 'Accepted');
+      if (customReq.status !== 'open' || hasAcceptedBid) {
+        return res.status(409).json({
+          message: 'Cannot delete a custom demand after a proposal has been accepted.'
+        });
+      }
+
+      memStore.requests.splice(idx, 1);
+      return res.json({ ok: true, id: reqId });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(reqId)) {
+      return res.status(400).json({ message: 'Invalid request ID' });
+    }
+
+    const customReq = await CustomRequest.findById(reqId);
+    if (!customReq) return res.status(404).json({ message: 'Custom demand not found' });
+
+    if (!isPosterOfDemand(customReq)) {
+      return res.status(403).json({
+        message: `Only ${customReq.buyerName || 'the patron who posted this demand'} can delete it.`
+      });
+    }
+
+    const hasAcceptedBid = (customReq.bids || []).some((b: any) => b.status === 'Accepted');
+    if (customReq.status !== 'open' || hasAcceptedBid) {
+      return res.status(409).json({
+        message: 'Cannot delete a custom demand after a proposal has been accepted.'
+      });
+    }
+
+    await CustomRequest.findByIdAndDelete(reqId);
+    return res.json({ ok: true, id: reqId });
+  } catch (err: any) {
+    return res.status(400).json({ message: err?.message || 'Failed to delete custom demand.' });
   }
 });
 
