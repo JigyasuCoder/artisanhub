@@ -4,7 +4,7 @@ import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
-import { User, Artwork, CustomRequest, Auction } from './models.js';
+import { User, Artwork, CustomRequest, Auction, Inquiry } from './models.js';
 
 dotenv.config();
 
@@ -738,7 +738,8 @@ const memStore = {
     _id: `auc-${i + 1}`,
     ...auc,
     endTime: auc.endTime.toISOString()
-  }))
+  })),
+  inquiries: [] as any[]
 };
 
 const cleanDigits = (val: string) => (val || '').replace(/\D/g, '');
@@ -2964,6 +2965,423 @@ app.post('/api/auctions/:id/bid', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     return res.status(400).json({ message: err.message });
+  }
+});
+
+// ==================== ARTWORK INQUIRIES (HUMAN-TO-HUMAN BUYER ↔ ARTIST CHAT) ====================
+
+function escapeRegex(str: string): string {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isInquiryBuyer(thread: any, user: AuthUser): boolean {
+  if (!thread || !user) return false;
+  return Boolean(thread.buyerId && String(thread.buyerId) === String(user.id));
+}
+
+function isInquiryArtist(thread: any, user: AuthUser): boolean {
+  if (!thread || !user) return false;
+  if (thread.artistId && String(thread.artistId) === String(user.id)) {
+    return true;
+  }
+  const threadArtist = String(thread.artistName || '').trim().toLowerCase();
+  const userName = String(user.name || '').trim().toLowerCase();
+  return Boolean(threadArtist && userName && threadArtist === userName);
+}
+
+function serializeInquiry(doc: any, viewer?: AuthUser | null) {
+  const plain = typeof doc?.toObject === 'function' ? doc.toObject() : doc;
+  const messages = Array.isArray(plain.messages)
+    ? plain.messages.map((m: any, idx: number) => ({
+        id: String(m.id || m._id || `msg-${idx}`),
+        senderId: String(m.senderId || ''),
+        senderName: String(m.senderName || 'User'),
+        senderRole: m.senderRole === 'artist' ? 'artist' : 'buyer',
+        text: String(m.text || ''),
+        createdAt: m.createdAt ? new Date(m.createdAt).toISOString() : new Date().toISOString()
+      }))
+    : [];
+
+  const buyerLastReadMs = plain.buyerLastReadAt ? new Date(plain.buyerLastReadAt).getTime() : 0;
+  const artistLastReadMs = plain.artistLastReadAt ? new Date(plain.artistLastReadAt).getTime() : 0;
+
+  let unreadForBuyer = 0;
+  let unreadForArtist = 0;
+  for (const m of messages) {
+    const msgMs = new Date(m.createdAt).getTime();
+    if (m.senderRole === 'artist' && msgMs > buyerLastReadMs) {
+      unreadForBuyer += 1;
+    }
+    if (m.senderRole === 'buyer' && msgMs > artistLastReadMs) {
+      unreadForArtist += 1;
+    }
+  }
+
+  return {
+    id: String(plain._id || plain.id || ''),
+    _id: String(plain._id || plain.id || ''),
+    artworkId: String(plain.artworkId || ''),
+    artworkTitle: String(plain.artworkTitle || 'Untitled Artwork'),
+    artworkImageUrl: normalizeArtworkImageUrl(plain.artworkImageUrl),
+    artworkDescription: String(plain.artworkDescription || ''),
+    artworkPrice: Number(plain.artworkPrice || 0),
+    artworkCategory: String(plain.artworkCategory || ''),
+    artworkMedium: String(plain.artworkMedium || ''),
+    artworkLocation: String(plain.artworkLocation || ''),
+    buyerId: String(plain.buyerId || ''),
+    buyerName: String(plain.buyerName || 'Collector'),
+    artistId: String(plain.artistId || ''),
+    artistName: String(plain.artistName || 'Local Artisan'),
+    messages,
+    lastMessageText: String(plain.lastMessageText || ''),
+    lastMessageAt: plain.lastMessageAt
+      ? new Date(plain.lastMessageAt).toISOString()
+      : new Date(plain.updatedAt || plain.createdAt || Date.now()).toISOString(),
+    unreadForBuyer,
+    unreadForArtist,
+    viewerIsBuyer: viewer ? isInquiryBuyer(plain, viewer) : false,
+    viewerIsArtist: viewer ? isInquiryArtist(plain, viewer) : false,
+    createdAt: plain.createdAt ? new Date(plain.createdAt).toISOString() : new Date().toISOString(),
+    updatedAt: plain.updatedAt ? new Date(plain.updatedAt).toISOString() : new Date().toISOString()
+  };
+}
+
+app.get('/api/inquiries', async (req: Request, res: Response) => {
+  try {
+    const authUser = await getAuthenticatedUser(req);
+    if (!authUser) {
+      return res.status(401).json({ message: 'Please sign in to view your inquiries.' });
+    }
+
+    const ready = await ensureMongoReady();
+    if (!ready) {
+      if (MONGO_URI) {
+        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
+      }
+      const list = memStore.inquiries
+        .filter((t) => isInquiryBuyer(t, authUser) || isInquiryArtist(t, authUser))
+        .sort(
+          (a, b) =>
+            new Date(b.lastMessageAt || b.updatedAt || b.createdAt).getTime() -
+            new Date(a.lastMessageAt || a.updatedAt || a.createdAt).getTime()
+        )
+        .map((t) => serializeInquiry(t, authUser));
+      return res.json(list);
+    }
+
+    const cleanName = String(authUser.name || '').trim();
+    const matchClauses: any[] = [
+      { buyerId: authUser.id },
+      { artistId: authUser.id }
+    ];
+    if (cleanName) {
+      matchClauses.push({ artistName: new RegExp(`^${escapeRegex(cleanName)}$`, 'i') });
+    }
+
+    const threads = await Inquiry.find({ $or: matchClauses }).sort({ lastMessageAt: -1, updatedAt: -1 });
+    return res.json(threads.map((t) => serializeInquiry(t, authUser)));
+  } catch (err: any) {
+    return res.status(500).json({ message: err?.message || 'Failed to fetch inquiries.' });
+  }
+});
+
+app.post('/api/inquiries', async (req: Request, res: Response) => {
+  try {
+    const authUser = await getAuthenticatedUser(req);
+    if (!authUser) {
+      return res.status(401).json({ message: 'Please sign in to inquire about an artwork.' });
+    }
+
+    const {
+      artworkId,
+      artworkTitle,
+      artworkImageUrl,
+      artworkDescription,
+      artworkPrice,
+      artworkCategory,
+      artworkMedium,
+      artworkLocation,
+      artistId,
+      artistName
+    } = req.body || {};
+
+    const rawArtworkId = String(artworkId || '').trim().slice(0, 120);
+    const rawTitle = String(artworkTitle || '').trim().slice(0, 200);
+    if (!rawArtworkId || !rawTitle) {
+      return res.status(400).json({ message: 'Artwork ID and title are required to start an inquiry.' });
+    }
+
+    const ready = await ensureMongoReady();
+    if (!ready) {
+      if (MONGO_URI) {
+        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
+      }
+
+      const existing = memStore.inquiries.find(
+        (t) => String(t.buyerId) === String(authUser.id) && String(t.artworkId) === rawArtworkId
+      );
+      if (existing) {
+        return res.json({ created: false, inquiry: serializeInquiry(existing, authUser) });
+      }
+
+      const memArt = memStore.artworks.find((a) => String(a.id || a._id) === rawArtworkId);
+      const resolvedArtistName = String(memArt?.artist || artistName || 'Local Artisan').trim().slice(0, 120);
+      const seedMatch = findSeedArtist(String(memArt?.artistId || artistId || resolvedArtistName));
+      const resolvedArtistId = String(memArt?.artistId || artistId || seedMatch?.id || '').trim().slice(0, 120);
+
+      const now = new Date().toISOString();
+      const id = `inq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const thread = {
+        id,
+        _id: id,
+        artworkId: rawArtworkId,
+        artworkTitle: String(memArt?.title || rawTitle).trim().slice(0, 200),
+        artworkImageUrl: normalizeArtworkImageUrl(memArt?.imageUrl || artworkImageUrl),
+        artworkDescription: String(memArt?.description || artworkDescription || '').trim().slice(0, 2000),
+        artworkPrice: Number(memArt?.price ?? artworkPrice ?? 0),
+        artworkCategory: String(memArt?.category || artworkCategory || '').trim().slice(0, 80),
+        artworkMedium: String(memArt?.medium || artworkMedium || '').trim().slice(0, 120),
+        artworkLocation: String(memArt?.location || artworkLocation || '').trim().slice(0, 160),
+        buyerId: authUser.id,
+        buyerName: authUser.name || 'Collector',
+        artistId: resolvedArtistId,
+        artistName: resolvedArtistName,
+        messages: [],
+        lastMessageText: '',
+        lastMessageAt: now,
+        buyerLastReadAt: now,
+        artistLastReadAt: now,
+        createdAt: now,
+        updatedAt: now
+      };
+      memStore.inquiries.unshift(thread);
+      return res.status(201).json({ created: true, inquiry: serializeInquiry(thread, authUser) });
+    }
+
+    const existing = await Inquiry.findOne({ buyerId: authUser.id, artworkId: rawArtworkId });
+    if (existing) {
+      return res.json({ created: false, inquiry: serializeInquiry(existing, authUser) });
+    }
+
+    let dbArt: any = null;
+    if (mongoose.Types.ObjectId.isValid(rawArtworkId)) {
+      dbArt = await Artwork.findById(rawArtworkId).lean();
+    }
+
+    const resolvedArtistName = String(dbArt?.artist || artistName || 'Local Artisan').trim().slice(0, 120);
+    const seedMatch = findSeedArtist(String(dbArt?.artistId || artistId || resolvedArtistName));
+    const resolvedArtistId = String(dbArt?.artistId || artistId || seedMatch?.id || '').trim().slice(0, 120);
+
+    const now = new Date();
+    try {
+      const created = await Inquiry.create({
+        artworkId: rawArtworkId,
+        artworkTitle: String(dbArt?.title || rawTitle).trim().slice(0, 200),
+        artworkImageUrl: normalizeArtworkImageUrl(dbArt?.imageUrl || artworkImageUrl),
+        artworkDescription: String(dbArt?.description || artworkDescription || '').trim().slice(0, 2000),
+        artworkPrice: Number(dbArt?.price ?? artworkPrice ?? 0),
+        artworkCategory: String(dbArt?.category || artworkCategory || '').trim().slice(0, 80),
+        artworkMedium: String(dbArt?.medium || artworkMedium || '').trim().slice(0, 120),
+        artworkLocation: String(dbArt?.location || artworkLocation || '').trim().slice(0, 160),
+        buyerId: authUser.id,
+        buyerName: authUser.name || 'Collector',
+        artistId: resolvedArtistId,
+        artistName: resolvedArtistName,
+        messages: [],
+        lastMessageText: '',
+        lastMessageAt: now,
+        buyerLastReadAt: now,
+        artistLastReadAt: now
+      });
+      return res.status(201).json({ created: true, inquiry: serializeInquiry(created, authUser) });
+    } catch (createErr: any) {
+      if (createErr?.code === 11000) {
+        const dup = await Inquiry.findOne({ buyerId: authUser.id, artworkId: rawArtworkId });
+        if (dup) {
+          return res.json({ created: false, inquiry: serializeInquiry(dup, authUser) });
+        }
+      }
+      throw createErr;
+    }
+  } catch (err: any) {
+    return res.status(500).json({ message: err?.message || 'Failed to open artwork inquiry.' });
+  }
+});
+
+app.post('/api/inquiries/:id/messages', async (req: Request, res: Response) => {
+  try {
+    const authUser = await getAuthenticatedUser(req);
+    if (!authUser) {
+      return res.status(401).json({ message: 'Please sign in to send messages.' });
+    }
+
+    const text = String(req.body?.text || '').trim();
+    if (!text) {
+      return res.status(400).json({ message: 'Message text cannot be empty.' });
+    }
+    if (text.length > 2000) {
+      return res.status(400).json({ message: 'Message must be 2000 characters or fewer.' });
+    }
+
+    const ready = await ensureMongoReady();
+    if (!ready) {
+      if (MONGO_URI) {
+        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
+      }
+      const thread = memStore.inquiries.find(
+        (t) => t.id === req.params.id || t._id === req.params.id
+      );
+      if (!thread) {
+        return res.status(404).json({ message: 'Inquiry thread not found.' });
+      }
+
+      const isBuyer = isInquiryBuyer(thread, authUser);
+      const isArtistParticipant = isInquiryArtist(thread, authUser);
+      if (!isBuyer && !isArtistParticipant) {
+        return res.status(403).json({ message: 'You are not authorized to reply to this inquiry.' });
+      }
+
+      const senderRole: 'buyer' | 'artist' =
+        isBuyer && !isArtistParticipant
+          ? 'buyer'
+          : isArtistParticipant && !isBuyer
+            ? 'artist'
+            : req.body?.senderRole === 'artist' && authUser.role === 'artist'
+              ? 'artist'
+              : 'buyer';
+
+      const nowIso = new Date().toISOString();
+      const msg = {
+        id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        senderId: authUser.id,
+        senderName: authUser.name || (senderRole === 'artist' ? 'Artist' : 'Buyer'),
+        senderRole,
+        text,
+        createdAt: nowIso
+      };
+
+      thread.messages.push(msg);
+      thread.lastMessageText = text.slice(0, 140);
+      thread.lastMessageAt = nowIso;
+      thread.updatedAt = nowIso;
+      if (senderRole === 'buyer') {
+        thread.buyerLastReadAt = nowIso;
+      } else {
+        thread.artistLastReadAt = nowIso;
+      }
+
+      return res.status(201).json({ inquiry: serializeInquiry(thread, authUser) });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid inquiry thread ID.' });
+    }
+
+    const thread = await Inquiry.findById(req.params.id);
+    if (!thread) {
+      return res.status(404).json({ message: 'Inquiry thread not found.' });
+    }
+
+    const isBuyer = isInquiryBuyer(thread, authUser);
+    const isArtistParticipant = isInquiryArtist(thread, authUser);
+    if (!isBuyer && !isArtistParticipant) {
+      return res.status(403).json({ message: 'You are not authorized to reply to this inquiry.' });
+    }
+
+    const senderRole: 'buyer' | 'artist' =
+      isBuyer && !isArtistParticipant
+        ? 'buyer'
+        : isArtistParticipant && !isBuyer
+          ? 'artist'
+          : req.body?.senderRole === 'artist' && authUser.role === 'artist'
+            ? 'artist'
+            : 'buyer';
+
+    const now = new Date();
+    const msg = {
+      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      senderId: authUser.id,
+      senderName: authUser.name || (senderRole === 'artist' ? 'Artist' : 'Buyer'),
+      senderRole,
+      text,
+      createdAt: now
+    };
+
+    thread.messages.push(msg);
+    thread.lastMessageText = text.slice(0, 140);
+    thread.lastMessageAt = now;
+    if (senderRole === 'buyer') {
+      thread.buyerLastReadAt = now;
+    } else {
+      thread.artistLastReadAt = now;
+    }
+
+    await thread.save();
+    return res.status(201).json({ inquiry: serializeInquiry(thread, authUser) });
+  } catch (err: any) {
+    return res.status(500).json({ message: err?.message || 'Failed to send inquiry message.' });
+  }
+});
+
+app.patch('/api/inquiries/:id/read', async (req: Request, res: Response) => {
+  try {
+    const authUser = await getAuthenticatedUser(req);
+    if (!authUser) {
+      return res.status(401).json({ message: 'Please sign in to update inquiry read status.' });
+    }
+
+    const ready = await ensureMongoReady();
+    if (!ready) {
+      if (MONGO_URI) {
+        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
+      }
+      const thread = memStore.inquiries.find(
+        (t) => t.id === req.params.id || t._id === req.params.id
+      );
+      if (!thread) {
+        return res.status(404).json({ message: 'Inquiry thread not found.' });
+      }
+      const isBuyer = isInquiryBuyer(thread, authUser);
+      const isArtistParticipant = isInquiryArtist(thread, authUser);
+      if (!isBuyer && !isArtistParticipant) {
+        return res.status(403).json({ message: 'Not authorized to access this inquiry.' });
+      }
+      const nowIso = new Date().toISOString();
+      if (isBuyer && (!isArtistParticipant || req.body?.viewerRole !== 'artist')) {
+        thread.buyerLastReadAt = nowIso;
+      }
+      if (isArtistParticipant && (!isBuyer || req.body?.viewerRole === 'artist')) {
+        thread.artistLastReadAt = nowIso;
+      }
+      return res.json({ inquiry: serializeInquiry(thread, authUser) });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid inquiry thread ID.' });
+    }
+
+    const thread = await Inquiry.findById(req.params.id);
+    if (!thread) {
+      return res.status(404).json({ message: 'Inquiry thread not found.' });
+    }
+
+    const isBuyer = isInquiryBuyer(thread, authUser);
+    const isArtistParticipant = isInquiryArtist(thread, authUser);
+    if (!isBuyer && !isArtistParticipant) {
+      return res.status(403).json({ message: 'Not authorized to access this inquiry.' });
+    }
+
+    const now = new Date();
+    if (isBuyer && (!isArtistParticipant || req.body?.viewerRole !== 'artist')) {
+      thread.buyerLastReadAt = now;
+    }
+    if (isArtistParticipant && (!isBuyer || req.body?.viewerRole === 'artist')) {
+      thread.artistLastReadAt = now;
+    }
+    await thread.save();
+    return res.json({ inquiry: serializeInquiry(thread, authUser) });
+  } catch (err: any) {
+    return res.status(500).json({ message: err?.message || 'Failed to mark inquiry as read.' });
   }
 });
 

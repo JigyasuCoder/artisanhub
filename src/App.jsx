@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
-  Shield, MapPin, Plus, Phone, User, Gavel, 
+  Shield, MapPin, Plus, User, Gavel, 
   CheckCircle2, Sparkles, Clock, Briefcase,
   Eye, Check, Calendar, LogOut, Database, RefreshCw,
   ShoppingCart, Trash2, Minus, Zap, Pencil, X, Award,
-  Bookmark, Heart
+  Bookmark, Heart, MessageSquare
 } from 'lucide-react';
 import SearchFilterBar from './components/SearchFilterBar';
 import AuthPage from './components/AuthPage';
@@ -14,6 +14,7 @@ import CheckoutPage from './components/CheckoutPage';
 import PaymentSuccessPage from './components/PaymentSuccessPage';
 import ArtistPortfolioPage from './components/ArtistPortfolioPage';
 import CollectionsView, { SaveToCollectionModal } from './components/CollectionsView';
+import InquiriesView from './components/InquiriesView';
 
 // Full-Stack API Endpoint (routes through unified Express server)
 const API_BASE_URL = "/api";
@@ -284,7 +285,7 @@ export default function App() {
       return 'artist-portfolio';
     }
     return 'marketplace';
-  }); // 'marketplace' | 'demands' | 'auctions' | 'collections' | 'profile' | 'future' | 'artist-portfolio'
+  }); // 'marketplace' | 'demands' | 'auctions' | 'inquiries' | 'collections' | 'profile' | 'future' | 'artist-portfolio'
   const [artistPortfolio, setArtistPortfolio] = useState({ artist: null, artworks: [] });
   const [isLoadingPortfolio, setIsLoadingPortfolio] = useState(() => {
     if (typeof window !== 'undefined' && /^\/artist\/([^/]+)/.test(window.location.pathname)) {
@@ -343,6 +344,10 @@ export default function App() {
   });
   const [collectionPickerArt, setCollectionPickerArt] = useState(null);
   const [activeCollectionId, setActiveCollectionId] = useState(null);
+  const [inquiries, setInquiries] = useState([]);
+  const [selectedInquiryId, setSelectedInquiryId] = useState(null);
+  const [isLoadingInquiries, setIsLoadingInquiries] = useState(false);
+  const [mobileInquiryChatOpen, setMobileInquiryChatOpen] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   // Filter & Search States
@@ -1028,6 +1033,7 @@ export default function App() {
     checkDbStatus();
     fetchMarketplaceData();
     fetchUserCollections(token);
+    fetchInquiries({ silent: true, tokenOverride: token });
     showNotification(`Welcome, ${userData.name}! Authenticated as ${userData.role === 'artist' ? 'Artisan' : 'Buyer'}.`);
   };
 
@@ -1040,6 +1046,9 @@ export default function App() {
     setIsEditingBio(false);
     setCollectionPickerArt(null);
     setActiveCollectionId(null);
+    setInquiries([]);
+    setSelectedInquiryId(null);
+    setMobileInquiryChatOpen(false);
     fetch(`${API_BASE_URL}/auth/logout`, {
       method: 'POST',
       credentials: 'include',
@@ -1662,6 +1671,275 @@ export default function App() {
     }
   };
 
+  // ==================== ARTWORK INQUIRIES (HUMAN-TO-HUMAN CHAT) ====================
+
+  const getInquiryUnreadCount = (thread) => {
+    if (!thread) return 0;
+    if (thread.viewerIsArtist && !thread.viewerIsBuyer) {
+      return Number(thread.unreadForArtist || 0);
+    }
+    if (thread.viewerIsBuyer && !thread.viewerIsArtist) {
+      return Number(thread.unreadForBuyer || 0);
+    }
+    return currentUser?.role === 'artist'
+      ? Number(thread.unreadForArtist || 0)
+      : Number(thread.unreadForBuyer || 0);
+  };
+
+  const totalUnreadInquiries = inquiries.reduce((sum, t) => sum + getInquiryUnreadCount(t), 0);
+
+  const fetchInquiries = useCallback(
+    async ({ silent = false, tokenOverride = '' } = {}) => {
+      if (!isAuthenticated && !tokenOverride) return;
+      if (!silent) setIsLoadingInquiries(true);
+      const activeToken = tokenOverride || authToken;
+      try {
+        const res = await fetch(`${API_BASE_URL}/inquiries`, {
+          credentials: 'include',
+          headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : {}
+        });
+        if (!res.ok) {
+          if (res.status === 401) setInquiries([]);
+          return;
+        }
+        const data = await res.json().catch(() => null);
+        if (Array.isArray(data)) {
+          setInquiries(data);
+          setSelectedInquiryId((prev) => {
+            if (prev && data.some((t) => (t.id || t._id) === prev)) return prev;
+            return data[0] ? data[0].id || data[0]._id : null;
+          });
+        }
+      } catch {
+        // ignore transient polling error
+      } finally {
+        if (!silent) setIsLoadingInquiries(false);
+      }
+    },
+    [isAuthenticated, authToken]
+  );
+
+  // Live polling sync while signed in (faster while viewing Inquiries tab)
+  useEffect(() => {
+    if (!isAuthenticated) return undefined;
+    let cancelled = false;
+
+    const loadThreads = async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/inquiries`, {
+          credentials: 'include',
+          headers: authToken ? { Authorization: `Bearer ${authToken}` } : {}
+        });
+        if (cancelled || !res.ok) {
+          if (!cancelled && res.status === 401) setInquiries([]);
+          return;
+        }
+        const data = await res.json().catch(() => null);
+        if (!cancelled && Array.isArray(data)) {
+          setInquiries(data);
+          setSelectedInquiryId((prev) => {
+            if (prev && data.some((t) => (t.id || t._id) === prev)) return prev;
+            return data[0] ? data[0].id || data[0]._id : null;
+          });
+        }
+      } catch {
+        // ignore transient polling error
+      }
+    };
+
+    loadThreads();
+    const intervalMs = activeTab === 'inquiries' ? 4000 : 15000;
+    const timer = setInterval(loadThreads, intervalMs);
+    const onFocus = () => loadThreads();
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [isAuthenticated, currentUser?.id, activeTab, authToken]);
+
+  const handleMarkInquiryRead = useCallback(
+    async (inquiryId, viewerRoleOverride) => {
+      if (!inquiryId || !isAuthenticated) return;
+      try {
+        const res = await fetch(`${API_BASE_URL}/inquiries/${encodeURIComponent(inquiryId)}/read`, {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'ArtisanHub',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
+          },
+          body: JSON.stringify({ viewerRole: viewerRoleOverride || currentUser?.role || 'buyer' })
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.inquiry) {
+          setInquiries((prev) =>
+            prev.map((t) => ((t.id || t._id) === inquiryId ? data.inquiry : t))
+          );
+        }
+      } catch {
+        // ignore transient read-sync errors
+      }
+    },
+    [isAuthenticated, authToken, currentUser]
+  );
+
+  const handleSelectInquiry = (inquiryId) => {
+    setSelectedInquiryId(inquiryId);
+    setMobileInquiryChatOpen(true);
+    const target = inquiries.find((t) => (t.id || t._id) === inquiryId);
+    if (target) {
+      const unread = getInquiryUnreadCount(target);
+      if (unread > 0) {
+        const role =
+          target.viewerIsArtist && !target.viewerIsBuyer
+            ? 'artist'
+            : target.viewerIsBuyer && !target.viewerIsArtist
+              ? 'buyer'
+              : currentUser?.role || 'buyer';
+        handleMarkInquiryRead(inquiryId, role);
+      }
+    }
+  };
+
+  const handleInquireArtwork = async (art) => {
+    if (!art) return;
+    const isArtworkTarget = Boolean(art.title);
+    const artistLabel = String(art.artist || 'Local Artisan').trim();
+    const resolvedArtistId = String(art.artistId || (!isArtworkTarget ? art.id || '' : '')).trim();
+    const artworkId = isArtworkTarget
+      ? String(art.id || art._id || `${art.title}-${artistLabel}`)
+      : `studio-commission-${resolvedArtistId || artistLabel.toLowerCase().replace(/\s+/g, '-')}`;
+    const artworkTitle = isArtworkTarget
+      ? String(art.title)
+      : `Custom Commission — ${artistLabel}`;
+    const artworkImageUrl = isArtworkTarget
+      ? art.imageUrl || ''
+      : artistPortfolio?.artworks?.[0]?.imageUrl || artistPortfolio?.artist?.profileImage || '';
+    const artworkDescription = isArtworkTarget
+      ? art.description || ''
+      : artistPortfolio?.artist?.bio || `Direct studio commission inquiry for ${artistLabel}.`;
+    const artworkCategory = isArtworkTarget ? art.category || '' : 'Custom Commission';
+    const artworkMedium = isArtworkTarget
+      ? art.medium || ''
+      : artistPortfolio?.artist?.specialization || '';
+    const artworkLocation = isArtworkTarget
+      ? art.location || ''
+      : artistPortfolio?.artist?.location || 'Bengaluru Local';
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/inquiries`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          artworkId,
+          artworkTitle,
+          artworkImageUrl,
+          artworkDescription,
+          artworkPrice: Number(art.price || 0),
+          artworkCategory,
+          artworkMedium,
+          artworkLocation,
+          artistId: resolvedArtistId,
+          artistName: artistLabel
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        showNotification('Please sign in to chat with the artist.');
+        return;
+      }
+      if (!res.ok || !data?.inquiry) {
+        showNotification(data?.message || 'Could not open inquiry chat.');
+        return;
+      }
+
+      const thread = data.inquiry;
+      const tid = thread.id || thread._id;
+      setInquiries((prev) => {
+        const filtered = prev.filter((t) => (t.id || t._id) !== tid);
+        return [thread, ...filtered];
+      });
+      setSelectedInquiryId(tid);
+      setMobileInquiryChatOpen(true);
+      navigateToTab('inquiries');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+
+      if (getInquiryUnreadCount(thread) > 0) {
+        handleMarkInquiryRead(tid, thread.viewerIsArtist && !thread.viewerIsBuyer ? 'artist' : 'buyer');
+      }
+
+      showNotification(
+        data.created
+          ? `Opened new inquiry chat for "${thread.artworkTitle}"`
+          : `Resumed existing chat for "${thread.artworkTitle}"`
+      );
+    } catch (err) {
+      showNotification(`Could not open inquiry: ${err?.message || 'Network error'}`);
+    }
+  };
+
+  const handleSendInquiryMessage = async (inquiryId, text, senderRole) => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/inquiries/${encodeURIComponent(inquiryId)}/messages`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ text, senderRole })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.inquiry) {
+        return { ok: false, message: data?.message || 'Failed to send message.' };
+      }
+      const updated = data.inquiry;
+      const uid = updated.id || updated._id;
+      setInquiries((prev) => {
+        const rest = prev.filter((t) => (t.id || t._id) !== uid);
+        return [updated, ...rest];
+      });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, message: err?.message || 'Network error while sending message.' };
+    }
+  };
+
+  const handleOpenArtworkFromInquiry = (thread) => {
+    if (!thread) return;
+    if (String(thread.artworkId || '').startsWith('studio-commission-')) {
+      handleOpenArtistPortfolio({
+        artistId: thread.artistId,
+        artist: thread.artistName
+      });
+      return;
+    }
+    const match = products.find(
+      (p) =>
+        String(p.id || p._id) === String(thread.artworkId) ||
+        (p.title === thread.artworkTitle && p.artist === thread.artistName)
+    );
+    if (match) {
+      setQuickViewProduct(match);
+      return;
+    }
+    setQuickViewProduct({
+      id: thread.artworkId,
+      title: thread.artworkTitle,
+      artist: thread.artistName,
+      artistId: thread.artistId,
+      imageUrl: thread.artworkImageUrl,
+      description: thread.artworkDescription,
+      price: thread.artworkPrice,
+      category: thread.artworkCategory || 'Original Art',
+      medium: thread.artworkMedium || 'Mixed Medium',
+      dimensions: 'Custom Size',
+      location: thread.artworkLocation || 'Bengaluru Local'
+    });
+  };
+
   // ==================== CART & DUMMY PAYMENT GATEWAY HANDLERS ====================
 
   const persistCart = (nextCart) => {
@@ -2059,6 +2337,30 @@ export default function App() {
             </button>
             <button
               onClick={() => {
+                navigateToTab('inquiries');
+                setMobileInquiryChatOpen(false);
+              }}
+              className={`px-3 py-1.5 rounded-lg transition-all whitespace-nowrap flex items-center gap-1.5 ${
+                activeTab === 'inquiries' && !isAuthViewOpen ? theme.navActive : theme.navIdle
+              }`}
+            >
+              <span>Inquiries</span>
+              {totalUnreadInquiries > 0 && (
+                <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-full leading-none tabular-nums ${
+                  activeTab === 'inquiries'
+                    ? isArtist
+                      ? 'bg-white text-emerald-800'
+                      : 'bg-slate-950 text-amber-400'
+                    : isArtist
+                      ? 'bg-emerald-700 text-white'
+                      : 'bg-amber-400 text-slate-950'
+                }`}>
+                  {totalUnreadInquiries}
+                </span>
+              )}
+            </button>
+            <button
+              onClick={() => {
                 navigateToTab('collections');
                 setActiveCollectionId(null);
               }}
@@ -2214,6 +2516,30 @@ export default function App() {
             }`}
           >
             Auctions
+          </button>
+          <button
+            onClick={() => {
+              navigateToTab('inquiries');
+              setMobileInquiryChatOpen(false);
+            }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap flex items-center gap-1.5 ${
+              activeTab === 'inquiries' && !isAuthViewOpen ? theme.navActive : theme.mobileNavIdle
+            }`}
+          >
+            <span>Inquiries</span>
+            {totalUnreadInquiries > 0 && (
+              <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-full leading-none tabular-nums ${
+                activeTab === 'inquiries'
+                  ? isArtist
+                    ? 'bg-white text-emerald-800'
+                    : 'bg-slate-950 text-amber-400'
+                  : isArtist
+                    ? 'bg-emerald-700 text-white'
+                    : 'bg-amber-400 text-slate-950'
+              }`}>
+                {totalUnreadInquiries}
+              </span>
+            )}
           </button>
           <button
             onClick={() => {
@@ -2498,7 +2824,7 @@ export default function App() {
               onSaveToCollection={(art) => setCollectionPickerArt(art)}
               onQuickView={(art) => setQuickViewProduct(art)}
               onSelectArtist={handleOpenArtistPortfolio}
-              onInquire={(art) => showNotification(`Contact request initiated for artist ${art.artist}!`)}
+              onInquire={handleInquireArtwork}
               onAddToCart={handleAddToCart}
               onBuyNow={handleBuyNow}
               onResetFilters={handleResetFilters}
@@ -2867,6 +3193,24 @@ export default function App() {
               ))}
             </div>
           </div>
+        )}
+
+        {/* ================= TAB: ARTWORK INQUIRIES (MULTI-CHAT) ================= */}
+        {activeTab === 'inquiries' && (
+          <InquiriesView
+            inquiries={inquiries}
+            selectedInquiryId={selectedInquiryId}
+            onSelectInquiry={handleSelectInquiry}
+            onSendMessage={handleSendInquiryMessage}
+            onOpenArtwork={handleOpenArtworkFromInquiry}
+            onExploreGallery={() => navigateToTab('marketplace')}
+            onRefresh={() => fetchInquiries()}
+            currentUser={currentUser}
+            isArtist={isArtist}
+            isLoading={isLoadingInquiries}
+            mobileShowChat={mobileInquiryChatOpen}
+            onBackToList={() => setMobileInquiryChatOpen(false)}
+          />
         )}
 
         {/* ================= TAB 4: ACCOUNT PROFILE & SECURITY ================= */}
@@ -3289,7 +3633,7 @@ export default function App() {
             onToggleLike={handleToggleLike}
             onSaveToCollection={(art) => setCollectionPickerArt(art)}
             onQuickView={(art) => setQuickViewProduct(art)}
-            onInquire={(target) => showNotification(`Contact request initiated for artist ${target.artist}!`)}
+            onInquire={handleInquireArtwork}
             onAddToCart={handleAddToCart}
             onBuyNow={handleBuyNow}
             isArtist={isArtist}
@@ -3436,11 +3780,11 @@ export default function App() {
                   onClick={() => {
                     const target = quickViewProduct;
                     setQuickViewProduct(null);
-                    showNotification(`Inquiry dispatched to artist ${target.artist}! Phone connection opened.`);
+                    handleInquireArtwork(target);
                   }}
                   className={`py-2.5 rounded-xl text-xs font-bold transition border flex items-center justify-center gap-1.5 ${theme.secondaryBtn}`}
                 >
-                  <Phone className={`w-3.5 h-3.5 ${theme.accentText}`} /> Inquiry
+                  <MessageSquare className={`w-3.5 h-3.5 ${theme.accentText}`} /> Inquiry
                 </button>
                 <button
                   onClick={() => handleAddToCart(quickViewProduct)}

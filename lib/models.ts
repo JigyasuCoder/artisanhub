@@ -113,8 +113,50 @@ const auctionSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// Artwork Inquiry Chat Schema (One canonical thread per buyer + artwork)
+const inquiryMessageSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true },
+    senderId: { type: String, required: true },
+    senderName: { type: String, required: true },
+    senderRole: { type: String, enum: ['buyer', 'artist'], required: true },
+    text: { type: String, required: true },
+    createdAt: { type: Date, default: Date.now }
+  },
+  { _id: false }
+);
+
+const inquirySchema = new mongoose.Schema(
+  {
+    artworkId: { type: String, required: true },
+    artworkTitle: { type: String, required: true },
+    artworkImageUrl: { type: String, default: '' },
+    artworkDescription: { type: String, default: '' },
+    artworkPrice: { type: Number, default: 0 },
+    artworkCategory: { type: String, default: '' },
+    artworkMedium: { type: String, default: '' },
+    artworkLocation: { type: String, default: '' },
+    buyerId: { type: String, required: true },
+    buyerName: { type: String, required: true },
+    artistId: { type: String, default: '' },
+    artistName: { type: String, required: true },
+    messages: { type: [inquiryMessageSchema], default: [] },
+    buyerLastReadAt: { type: Date, default: Date.now },
+    artistLastReadAt: { type: Date, default: null },
+    lastMessageAt: { type: Date, default: Date.now },
+    lastMessageText: { type: String, default: '' }
+  },
+  { timestamps: true }
+);
+
+inquirySchema.index({ buyerId: 1, artworkId: 1 }, { unique: true });
+inquirySchema.index({ artistId: 1, lastMessageAt: -1 });
+inquirySchema.index({ artistName: 1, lastMessageAt: -1 });
+
 export const User = mongoose.models.User || mongoose.model('User', userSchema);
 export const Artwork = mongoose.models.Artwork || mongoose.model('Artwork', artworkSchema);
 export const CustomRequest = mongoose.models.CustomRequest || mongoose.model('CustomRequest', customRequestSchema);
 export const Bid = mongoose.models.Bid || mongoose.model('Bid', bidSchema);
 export const Auction = mongoose.models.Auction || mongoose.model('Auction', auctionSchema);
+export const Inquiry = mongoose.models.Inquiry || mongoose.model('Inquiry', inquirySchema);
+
