@@ -44,6 +44,202 @@ function getMsg91Config() {
   return { widgetId, tokenAuth, authkey };
 }
 
+const GEOCODE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days cache TTL
+const NOMINATIM_MIN_INTERVAL_MS = 1100; // Respect OpenStreetMap Nominatim max 1 req/sec policy
+const NOMINATIM_USER_AGENT = 'ArtisanHub/1.0 (https://artisanhub.local; hyper-local-art-marketplace)';
+
+interface CachedGeocodeResult {
+  lat: number;
+  lng: number;
+  roughLat: number;
+  roughLng: number;
+  roughLocationLabel: string;
+  cachedAt: number;
+}
+
+const geocodeMemoryCache = new Map<string, CachedGeocodeResult>();
+const geocodeInFlight = new Map<
+  string,
+  Promise<
+    | {
+        ok: true;
+        lat: number;
+        lng: number;
+        roughLat: number;
+        roughLng: number;
+        roughLocationLabel: string;
+        roughGeoUpdatedAt: Date;
+      }
+    | { ok: false; rateLimited?: boolean; message: string }
+  >
+>();
+
+let lastNominatimCallAt = 0;
+let nominatimQueue: Promise<void> = Promise.resolve();
+
+function scheduleNominatim<T>(fn: () => Promise<T>): Promise<T> {
+  const run = nominatimQueue.then(async () => {
+    const waitMs = Math.max(0, NOMINATIM_MIN_INTERVAL_MS - (Date.now() - lastNominatimCallAt));
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    lastNominatimCallAt = Date.now();
+    return fn();
+  });
+  nominatimQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+// Round coordinates to ~275m neighborhood centroid granularity to preserve artist privacy
+function toRoughCoord(value: number): number {
+  return Math.round(value * 400) / 400;
+}
+
+function isRoughGeoFresh(record: {
+  roughLat?: number | null;
+  roughLng?: number | null;
+  roughGeoUpdatedAt?: Date | string | null;
+}): boolean {
+  if (typeof record.roughLat !== 'number' || typeof record.roughLng !== 'number') return false;
+  if (!Number.isFinite(record.roughLat) || !Number.isFinite(record.roughLng)) return false;
+  if (!record.roughGeoUpdatedAt) return false;
+  const ts = new Date(record.roughGeoUpdatedAt).getTime();
+  if (!Number.isFinite(ts)) return false;
+  return Date.now() - ts < GEOCODE_CACHE_TTL_MS;
+}
+
+async function geocodeRoughLocation(rawLocation: string): Promise<
+  | {
+      ok: true;
+      lat: number;
+      lng: number;
+      roughLat: number;
+      roughLng: number;
+      roughLocationLabel: string;
+      roughGeoUpdatedAt: Date;
+    }
+  | { ok: false; rateLimited?: boolean; message: string }
+> {
+  const cleanLocation = String(rawLocation || '').trim().slice(0, 200);
+  if (!cleanLocation || cleanLocation.length < 2) {
+    return { ok: false, message: 'Location string is empty or too short.' };
+  }
+
+  // Avoid passing raw coordinate pairs to forward geocoding
+  if (/^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/.test(cleanLocation)) {
+    return { ok: false, message: 'Please provide a neighborhood or city name rather than raw coordinates.' };
+  }
+
+  const cacheKey = cleanLocation.toLowerCase();
+  const cached = geocodeMemoryCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < GEOCODE_CACHE_TTL_MS) {
+    return {
+      ok: true,
+      lat: cached.lat,
+      lng: cached.lng,
+      roughLat: cached.roughLat,
+      roughLng: cached.roughLng,
+      roughLocationLabel: cached.roughLocationLabel,
+      roughGeoUpdatedAt: new Date(cached.cachedAt)
+    };
+  }
+
+  const existingPromise = geocodeInFlight.get(cacheKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const promise = (async () => {
+    try {
+      const fetchCandidate = async (queryStr: string) =>
+        scheduleNominatim(async () => {
+          const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(
+            queryStr
+          )}&limit=1&addressdetails=1&viewbox=77.35,13.20,77.85,12.75&bounded=0`;
+          const res = await fetch(url, {
+            method: 'GET',
+            headers: {
+              Accept: 'application/json',
+              'Accept-Language': 'en',
+              'User-Agent': NOMINATIM_USER_AGENT
+            }
+          });
+          if (res.status === 429) {
+            return { rateLimited: true as const, items: [] as any[] };
+          }
+          if (!res.ok) {
+            return { rateLimited: false as const, items: [] as any[] };
+          }
+          const items = (await res.json().catch(() => [])) as any[];
+          return { rateLimited: false as const, items: Array.isArray(items) ? items : [] };
+        });
+
+      let result = await fetchCandidate(cleanLocation);
+      if (result.rateLimited) {
+        return {
+          ok: false as const,
+          rateLimited: true,
+          message: 'OpenStreetMap geocoding is temporarily busy. Please wait a moment and try again.'
+        };
+      }
+
+      // If bare neighborhood name didn't match, try stripping common suffixes like "Local"
+      if (result.items.length === 0 && /\blocal\b/i.test(cleanLocation)) {
+        const simplified = cleanLocation.replace(/\blocal\b/gi, '').trim();
+        if (simplified.length >= 2) {
+          result = await fetchCandidate(simplified);
+        }
+      }
+
+      const first = result.items[0];
+      const lat = Number(first?.lat);
+      const lng = Number(first?.lon);
+
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        const now = Date.now();
+        const entry: CachedGeocodeResult = {
+          lat,
+          lng,
+          roughLat: toRoughCoord(lat),
+          roughLng: toRoughCoord(lng),
+          roughLocationLabel: String(first?.display_name || cleanLocation),
+          cachedAt: now
+        };
+        geocodeMemoryCache.set(cacheKey, entry);
+        return {
+          ok: true as const,
+          lat: entry.lat,
+          lng: entry.lng,
+          roughLat: entry.roughLat,
+          roughLng: entry.roughLng,
+          roughLocationLabel: entry.roughLocationLabel,
+          roughGeoUpdatedAt: new Date(now)
+        };
+      }
+
+      return {
+        ok: false as const,
+        message: 'Could not locate that neighborhood on OpenStreetMap. Try including the city name (e.g., "Indiranagar, Bengaluru").'
+      };
+    } catch (err: any) {
+      return {
+        ok: false as const,
+        message: err?.message || 'Network error reaching OpenStreetMap Nominatim.'
+      };
+    }
+  })();
+
+  geocodeInFlight.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    geocodeInFlight.delete(cacheKey);
+  }
+}
+
 app.use(express.json());
 
 interface AuthUser {
@@ -366,11 +562,15 @@ interface MemUser {
   role: string;
   name: string;
   location: string;
+  roughLat: number | null;
+  roughLng: number | null;
+  roughLocationLabel: string;
+  roughGeoUpdatedAt: string | null;
   bio: string;
   isVerified: boolean;
 }
 
-const demoProfileOverrides = new Map<string, { name?: string; bio?: string }>();
+const demoProfileOverrides = new Map<string, { name?: string; bio?: string; location?: string; roughLat?: number | null; roughLng?: number | null }>();
 const demoPasswordOverrides = new Map<string, string>();
 const consumedOtpTokens = new Map<string, number>();
 
@@ -395,6 +595,10 @@ const memStore = {
     id: `art-${i + 1}`,
     _id: `art-${i + 1}`,
     ...art,
+    roughLat: null as number | null,
+    roughLng: null as number | null,
+    roughLocationLabel: '',
+    roughGeoUpdatedAt: null as string | null,
     createdAt: new Date(Date.now() - i * 60000).toISOString()
   })),
   requests: SEED_REQUESTS.map((req, i) => ({
@@ -931,6 +1135,22 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       });
     }
 
+    const cleanLocation = (location && location.trim()) || 'Bengaluru Local';
+    const geoRes = await geocodeRoughLocation(cleanLocation);
+    const roughFields = geoRes.ok
+      ? {
+          roughLat: geoRes.roughLat,
+          roughLng: geoRes.roughLng,
+          roughLocationLabel: geoRes.roughLocationLabel,
+          roughGeoUpdatedAt: geoRes.roughGeoUpdatedAt
+        }
+      : {
+          roughLat: null,
+          roughLng: null,
+          roughLocationLabel: '',
+          roughGeoUpdatedAt: null
+        };
+
     const ready = await ensureMongoReady();
     if (!ready) {
       if (MONGO_URI) {
@@ -957,7 +1177,11 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
         password: hashedPassword,
         role: targetRole,
         name: (name && name.trim()) || (targetRole === 'artist' ? 'Master Artisan' : 'Art Connoisseur'),
-        location: (location && location.trim()) || 'Bengaluru Local',
+        location: cleanLocation,
+        roughLat: roughFields.roughLat,
+        roughLng: roughFields.roughLng,
+        roughLocationLabel: roughFields.roughLocationLabel,
+        roughGeoUpdatedAt: roughFields.roughGeoUpdatedAt ? roughFields.roughGeoUpdatedAt.toISOString() : null,
         bio: bio || '',
         isVerified: true
       };
@@ -975,6 +1199,9 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
           phone: newUser.phone,
           email: newUser.email,
           location: newUser.location,
+          roughLat: newUser.roughLat,
+          roughLng: newUser.roughLng,
+          roughLocationLabel: newUser.roughLocationLabel,
           bio: newUser.bio,
           isVerified: newUser.isVerified
         }
@@ -1012,7 +1239,11 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       password: hashedPassword,
       role: targetRole,
       name: (name && name.trim()) || (targetRole === 'artist' ? 'Master Artisan' : 'Art Connoisseur'),
-      location: (location && location.trim()) || 'Bengaluru Local',
+      location: cleanLocation,
+      roughLat: roughFields.roughLat,
+      roughLng: roughFields.roughLng,
+      roughLocationLabel: roughFields.roughLocationLabel,
+      roughGeoUpdatedAt: roughFields.roughGeoUpdatedAt,
       bio: bio || '',
       isVerified: true
     });
@@ -1029,6 +1260,9 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
         phone: user.phone,
         email: user.email,
         location: user.location,
+        roughLat: user.roughLat ?? null,
+        roughLng: user.roughLng ?? null,
+        roughLocationLabel: user.roughLocationLabel || '',
         bio: user.bio,
         isVerified: user.isVerified
       }
@@ -1346,18 +1580,24 @@ app.patch('/api/auth/profile', async (req: Request, res: Response) => {
     const nextName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const hasBio = typeof req.body?.bio === 'string';
     const nextBio = hasBio ? req.body.bio.trim() : undefined;
+    const hasLocation = typeof req.body?.location === 'string' && req.body.location.trim().length > 0;
+    const nextLocation = hasLocation ? req.body.location.trim() : undefined;
 
     if (req.body?.name !== undefined && !nextName) {
       return res.status(400).json({ message: 'Display name cannot be empty.' });
     }
 
     const updatedName = nextName || authUser.name;
+    const geoRes = nextLocation ? await geocodeRoughLocation(nextLocation) : null;
 
     if (authUser.id === 'usr-101' || authUser.id === 'usr-art-1') {
       const prev = demoProfileOverrides.get(authUser.id) || {};
       demoProfileOverrides.set(authUser.id, {
         name: updatedName,
-        bio: hasBio ? nextBio : prev.bio
+        bio: hasBio ? nextBio : prev.bio,
+        location: nextLocation || prev.location,
+        roughLat: geoRes?.ok ? geoRes.roughLat : prev.roughLat,
+        roughLng: geoRes?.ok ? geoRes.roughLng : prev.roughLng
       });
     } else {
       const ready = await ensureMongoReady();
@@ -1366,10 +1606,28 @@ app.patch('/api/auth/profile', async (req: Request, res: Response) => {
         if (memUser) {
           memUser.name = updatedName;
           if (hasBio && nextBio !== undefined) memUser.bio = nextBio;
+          if (nextLocation) {
+            memUser.location = nextLocation;
+            if (geoRes?.ok) {
+              memUser.roughLat = geoRes.roughLat;
+              memUser.roughLng = geoRes.roughLng;
+              memUser.roughLocationLabel = geoRes.roughLocationLabel;
+              memUser.roughGeoUpdatedAt = geoRes.roughGeoUpdatedAt.toISOString();
+            }
+          }
         }
       } else if (mongoose.Types.ObjectId.isValid(authUser.id)) {
-        const updateFields: Record<string, string> = { name: updatedName };
+        const updateFields: Record<string, any> = { name: updatedName };
         if (hasBio && nextBio !== undefined) updateFields.bio = nextBio;
+        if (nextLocation) {
+          updateFields.location = nextLocation;
+          if (geoRes?.ok) {
+            updateFields.roughLat = geoRes.roughLat;
+            updateFields.roughLng = geoRes.roughLng;
+            updateFields.roughLocationLabel = geoRes.roughLocationLabel;
+            updateFields.roughGeoUpdatedAt = geoRes.roughGeoUpdatedAt;
+          }
+        }
         await User.findByIdAndUpdate(authUser.id, updateFields);
       }
     }
@@ -1378,10 +1636,53 @@ app.patch('/api/auth/profile', async (req: Request, res: Response) => {
     setAuthCookie(res, req, refreshedToken);
     return res.json({
       token: refreshedToken,
-      user: { id: authUser.id, name: updatedName, role: authUser.role, bio: nextBio }
+      user: {
+        id: authUser.id,
+        name: updatedName,
+        role: authUser.role,
+        bio: nextBio,
+        ...(nextLocation ? { location: nextLocation } : {}),
+        ...(geoRes?.ok
+          ? {
+              roughLat: geoRes.roughLat,
+              roughLng: geoRes.roughLng,
+              roughLocationLabel: geoRes.roughLocationLabel
+            }
+          : {})
+      }
     });
   } catch (err: any) {
     return res.status(500).json({ message: err.message || 'Failed to update profile' });
+  }
+});
+
+// ==================== OPENSTREETMAP NOMINATIM GEOCODING ROUTE ====================
+
+app.post('/api/geocode', async (req: Request, res: Response) => {
+  try {
+    const rawLocation = typeof req.body?.location === 'string' ? req.body.location.trim() : '';
+    if (!rawLocation || rawLocation.length < 2) {
+      return res.status(400).json({ message: 'Please enter a valid neighborhood or city name.' });
+    }
+
+    const result = await geocodeRoughLocation(rawLocation);
+    if (!result.ok) {
+      if (result.rateLimited) {
+        return res.status(429).json({ message: result.message });
+      }
+      return res.status(404).json({ message: result.message });
+    }
+
+    return res.json({
+      lat: result.lat,
+      lng: result.lng,
+      roughLat: result.roughLat,
+      roughLng: result.roughLng,
+      label: result.roughLocationLabel,
+      roughLocationLabel: result.roughLocationLabel
+    });
+  } catch (err: any) {
+    return res.status(500).json({ message: err?.message || 'Failed to resolve neighborhood location.' });
   }
 });
 
@@ -1396,6 +1697,32 @@ app.get('/api/artworks', async (_req: Request, res: Response) => {
           message: 'MongoDB Atlas is temporarily unavailable. Please try again.'
         });
       }
+
+      const uniqueMissing = Array.from(
+        new Set(
+          memStore.artworks
+            .filter((art) => !isRoughGeoFresh(art) && art.location)
+            .map((art) => String(art.location).trim())
+            .filter(Boolean)
+        )
+      ).slice(0, 6);
+
+      if (uniqueMissing.length > 0) {
+        const geoMap = new Map<string, Awaited<ReturnType<typeof geocodeRoughLocation>>>();
+        for (const loc of uniqueMissing) {
+          geoMap.set(loc, await geocodeRoughLocation(loc));
+        }
+        for (const art of memStore.artworks) {
+          const geo = geoMap.get(String(art.location || '').trim());
+          if (geo?.ok) {
+            art.roughLat = geo.roughLat;
+            art.roughLng = geo.roughLng;
+            art.roughLocationLabel = geo.roughLocationLabel;
+            art.roughGeoUpdatedAt = geo.roughGeoUpdatedAt.toISOString();
+          }
+        }
+      }
+
       return res.json(memStore.artworks);
     }
 
@@ -1403,6 +1730,45 @@ app.get('/api/artworks', async (_req: Request, res: Response) => {
     if (artworks.length === 0) {
       await Artwork.insertMany(SEED_ARTWORKS);
       artworks = await Artwork.find().sort({ createdAt: -1 });
+    }
+
+    const missingGeoArtworks = artworks.filter((art) => !isRoughGeoFresh(art) && art.location);
+    if (missingGeoArtworks.length > 0) {
+      const uniqueLocations = Array.from(
+        new Set(missingGeoArtworks.map((art) => String(art.location).trim()).filter(Boolean))
+      ).slice(0, 6);
+
+      const geoByLocation = new Map<string, Awaited<ReturnType<typeof geocodeRoughLocation>>>();
+      for (const loc of uniqueLocations) {
+        geoByLocation.set(loc, await geocodeRoughLocation(loc));
+      }
+
+      const dbUpdates: Promise<any>[] = [];
+      for (const art of missingGeoArtworks) {
+        const geo = geoByLocation.get(String(art.location || '').trim());
+        if (geo?.ok) {
+          art.roughLat = geo.roughLat;
+          art.roughLng = geo.roughLng;
+          art.roughLocationLabel = geo.roughLocationLabel;
+          art.roughGeoUpdatedAt = geo.roughGeoUpdatedAt;
+          dbUpdates.push(
+            Artwork.updateOne(
+              { _id: art._id },
+              {
+                $set: {
+                  roughLat: geo.roughLat,
+                  roughLng: geo.roughLng,
+                  roughLocationLabel: geo.roughLocationLabel,
+                  roughGeoUpdatedAt: geo.roughGeoUpdatedAt
+                }
+              }
+            ).catch(() => {})
+          );
+        }
+      }
+      if (dbUpdates.length > 0) {
+        await Promise.all(dbUpdates);
+      }
     }
 
     const mapped = artworks.map(art => ({
@@ -1417,6 +1783,9 @@ app.get('/api/artworks', async (_req: Request, res: Response) => {
       description: art.description,
       imageUrl: normalizeArtworkImageUrl(art.imageUrl),
       location: art.location,
+      roughLat: typeof art.roughLat === 'number' ? art.roughLat : null,
+      roughLng: typeof art.roughLng === 'number' ? art.roughLng : null,
+      roughLocationLabel: art.roughLocationLabel || '',
       likes: art.likes || 0,
       featured: art.featured || false,
       createdAt: art.createdAt
@@ -1442,6 +1811,9 @@ app.post('/api/artworks', async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Valid title, category, and positive price are required' });
     }
 
+    const cleanLocation = location ? String(location).trim() : 'Bengaluru Local';
+    const geoRes = await geocodeRoughLocation(cleanLocation);
+
     const artworkPayload = {
       title: title.trim(),
       artist: (artist || 'Local Artisan').trim(),
@@ -1451,7 +1823,11 @@ app.post('/api/artworks', async (req: Request, res: Response) => {
       dimensions: dimensions ? dimensions.trim() : 'Standard',
       description: description ? description.trim() : '',
       imageUrl: normalizeArtworkImageUrl(imageUrl),
-      location: location ? location.trim() : 'Bengaluru Local',
+      location: cleanLocation,
+      roughLat: geoRes.ok ? geoRes.roughLat : null,
+      roughLng: geoRes.ok ? geoRes.roughLng : null,
+      roughLocationLabel: geoRes.ok ? geoRes.roughLocationLabel : '',
+      roughGeoUpdatedAt: geoRes.ok ? geoRes.roughGeoUpdatedAt : null,
       likes: 1,
       featured: false
     };
@@ -1468,6 +1844,7 @@ app.post('/api/artworks', async (req: Request, res: Response) => {
         id,
         _id: id,
         ...artworkPayload,
+        roughGeoUpdatedAt: artworkPayload.roughGeoUpdatedAt ? artworkPayload.roughGeoUpdatedAt.toISOString() : null,
         createdAt: new Date().toISOString()
       };
       memStore.artworks.unshift(newArt);

@@ -8,6 +8,7 @@ import {
 import SearchFilterBar from './components/SearchFilterBar';
 import AuthPage from './components/AuthPage';
 import ArtGalleryGrid from './components/ArtGalleryGrid';
+import NeighborhoodMapPanel from './components/NeighborhoodMapPanel';
 import CheckoutPage from './components/CheckoutPage';
 import PaymentSuccessPage from './components/PaymentSuccessPage';
 
@@ -35,6 +36,19 @@ const normalizeImageUrl = (rawUrl, fallback = DEFAULT_ARTWORK_IMAGE) => {
   if (trimmed.includes('photo-1579783902614-a3fb3927b675')) return DEFAULT_ARTWORK_IMAGE;
   if (trimmed.includes('photo-1561839561-b13bcfe95249')) return DEFAULT_AUCTION_IMAGE;
   return /^(https?:\/\/|\/|data:image\/)/i.test(trimmed) ? trimmed : fallback;
+};
+
+// Haversine great-circle distance in kilometers (live user location -> artist rough area)
+const calculateDistanceKm = (lat1, lng1, lat2, lng2) => {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c * 10) / 10;
 };
 
 // INITIAL MOCK DATA SETS
@@ -286,6 +300,15 @@ export default function App() {
   const [sortBy, setSortBy] = useState('default');
   const [demandsFilter, setDemandsFilter] = useState('all'); // 'all' | 'open' | 'in-progress'
 
+  // Customer Location & Radius Filter States (GPS, OSM search, or Map Pin; ephemeral in browser memory)
+  const [customerLocation, setCustomerLocation] = useState(null); // { lat, lng, label, mode: 'gps' | 'search' | 'pin' }
+  const [locationStatus, setLocationStatus] = useState('idle'); // 'idle' | 'locating' | 'granted' | 'denied' | 'unsupported' | 'error'
+  const [locationError, setLocationError] = useState('');
+  const [isGeocodingLocation, setIsGeocodingLocation] = useState(false);
+  const [isRadiusEnabled, setIsRadiusEnabled] = useState(false); // false = All; auto-enables once customer sets a location
+  const [radiusKm, setRadiusKm] = useState(15);
+  const [isMapOpen, setIsMapOpen] = useState(false);
+
   // Authentication Gate State - Persistent UI flag, session verified via HttpOnly cookie / in-memory JWT
   const [authToken, setAuthToken] = useState('');
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
@@ -328,7 +351,7 @@ export default function App() {
 
   // Form Input States
   const [newArtForm, setNewArtForm] = useState({
-    title: '', category: 'Oil Painting', price: '', medium: '', dimensions: '', description: '', imageUrl: ''
+    title: '', category: 'Oil Painting', price: '', medium: '', dimensions: '', description: '', imageUrl: '', location: ''
   });
   const [newReqForm, setNewReqForm] = useState({
     title: '', category: 'Modern Art', budgetMin: '', budgetMax: '', deadline: '', description: ''
@@ -525,6 +548,133 @@ export default function App() {
   const categoriesList = ['All', 'Oil Painting', 'Sculpture', 'Sketch', 'Digital Art', 'Ceramics', 'Textile Art'];
   const maxAvailablePrice = Math.max(100000, ...products.map(p => Number(p.price || 0)));
 
+  // Request live GPS coordinates from the browser (or user can pick via OSM search / map pin)
+  const requestLiveLocation = () => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      setLocationStatus('unsupported');
+      setLocationError('Live geolocation is unavailable here. Search an area or click Pin on Map instead.');
+      return;
+    }
+
+    setLocationStatus('locating');
+    setLocationError('');
+
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const coords = {
+          lat: position.coords.latitude,
+          lng: position.coords.longitude,
+          label: 'Live GPS',
+          mode: 'gps',
+          accuracy: position.coords.accuracy,
+          updatedAt: Date.now()
+        };
+        setCustomerLocation(coords);
+        setLocationStatus('granted');
+        setLocationError('');
+        setIsRadiusEnabled(true);
+
+        if (products.some((p) => typeof p.roughLat !== 'number' || typeof p.roughLng !== 'number')) {
+          fetchMarketplaceData();
+        }
+        showNotification(`Live GPS active — showing artists within ${radiusKm} km.`);
+      },
+      (err) => {
+        if (err.code === 1) {
+          setLocationStatus('denied');
+          setLocationError('GPS permission denied. You can still enter an area name or click Pin on Map.');
+        } else if (err.code === 3) {
+          setLocationStatus('error');
+          setLocationError('GPS request timed out. Try again or search an area / Pin on Map.');
+        } else {
+          setLocationStatus('error');
+          setLocationError('Could not read GPS. Try entering an area or clicking Pin on Map.');
+        }
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+    );
+  };
+
+  // Search manual neighborhood / city via keyless OpenStreetMap Nominatim proxy
+  const handleSearchCustomerNeighborhood = async (query) => {
+    const clean = (query || '').trim();
+    if (clean.length < 2) {
+      setLocationError('Please enter at least 2 characters for the area or city name.');
+      return;
+    }
+
+    setIsGeocodingLocation(true);
+    setLocationError('');
+    try {
+      const res = await fetch(`${API_BASE_URL}/geocode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ location: clean })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || typeof data.lat !== 'number' || typeof data.lng !== 'number') {
+        setLocationError(data.message || 'Could not locate that neighborhood on OpenStreetMap.');
+        return;
+      }
+
+      const shortLabel = String(data.label || clean).split(',').slice(0, 2).join(',').trim() || clean;
+      setCustomerLocation({
+        lat: data.lat,
+        lng: data.lng,
+        label: shortLabel,
+        mode: 'search',
+        updatedAt: Date.now()
+      });
+      setLocationStatus('granted');
+      setLocationError('');
+      setIsRadiusEnabled(true);
+      if (products.some((p) => typeof p.roughLat !== 'number' || typeof p.roughLng !== 'number')) {
+        fetchMarketplaceData();
+      }
+      showNotification(`Centered on ${shortLabel} — filtering within ${radiusKm} km.`);
+    } catch {
+      setLocationError('Network error looking up that neighborhood on OpenStreetMap.');
+    } finally {
+      setIsGeocodingLocation(false);
+    }
+  };
+
+  // Place or drag customer pin directly on the collapsible Leaflet map
+  const handleSelectMapPoint = ({ lat, lng }) => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    setCustomerLocation({
+      lat,
+      lng,
+      label: `Map Pin (${lat.toFixed(3)}, ${lng.toFixed(3)})`,
+      mode: 'pin',
+      updatedAt: Date.now()
+    });
+    setLocationStatus('granted');
+    setLocationError('');
+    setIsRadiusEnabled(true);
+    if (products.some((p) => typeof p.roughLat !== 'number' || typeof p.roughLng !== 'number')) {
+      fetchMarketplaceData();
+    }
+  };
+
+  const handleClearCustomerLocation = () => {
+    setCustomerLocation(null);
+    setLocationStatus('idle');
+    setLocationError('');
+    setIsRadiusEnabled(false);
+    if (sortBy === 'distance-asc') {
+      setSortBy('default');
+    }
+  };
+
+  const openAddArtModal = () => {
+    setNewArtForm((prev) => ({
+      ...prev,
+      location: prev.location || currentUser.location || 'Bengaluru Local'
+    }));
+    setIsAddArtOpen(true);
+  };
+
   // Reset all filters
   const handleResetFilters = () => {
     setSearchQuery('');
@@ -532,22 +682,54 @@ export default function App() {
     setSelectedArtist('All');
     setMaxPriceFilter(maxAvailablePrice);
     setSortBy('default');
+    setIsRadiusEnabled(false);
+    setRadiusKm(15);
   };
 
+  // Annotate products with Haversine distance when customer location is set (GPS, area search, or map pin)
+  const productsWithDistance = products.map((item) => {
+    if (
+      customerLocation &&
+      typeof item.roughLat === 'number' &&
+      Number.isFinite(item.roughLat) &&
+      typeof item.roughLng === 'number' &&
+      Number.isFinite(item.roughLng)
+    ) {
+      return {
+        ...item,
+        distanceKm: calculateDistanceKm(
+          customerLocation.lat,
+          customerLocation.lng,
+          item.roughLat,
+          item.roughLng
+        )
+      };
+    }
+    return { ...item, distanceKm: null };
+  });
+
   // Filter & Sort artworks catalog
-  const filteredProducts = products.filter(item => {
+  const filteredProducts = productsWithDistance.filter(item => {
     const q = searchQuery.toLowerCase();
     const matchesSearch = 
       (item.title || '').toLowerCase().includes(q) || 
-      (item.artist || '').toLowerCase().includes(q) ||
+      (item.artist || '').toLowerCase().includes(q) || 
       (item.category || '').toLowerCase().includes(q) ||
       (item.location && item.location.toLowerCase().includes(q)) ||
       (item.medium && item.medium.toLowerCase().includes(q));
     const matchesCategory = selectedCategory === 'All' || item.category === selectedCategory;
     const matchesArtist = selectedArtist === 'All' || item.artist === selectedArtist;
     const matchesPrice = Number(item.price || 0) <= maxPriceFilter;
-    return matchesSearch && matchesCategory && matchesArtist && matchesPrice;
+    const matchesRadius =
+      !(customerLocation && isRadiusEnabled) ||
+      (typeof item.distanceKm === 'number' && item.distanceKm <= radiusKm);
+    return matchesSearch && matchesCategory && matchesArtist && matchesPrice && matchesRadius;
   }).sort((a, b) => {
+    if (sortBy === 'distance-asc') {
+      const da = typeof a.distanceKm === 'number' ? a.distanceKm : Number.POSITIVE_INFINITY;
+      const db = typeof b.distanceKm === 'number' ? b.distanceKm : Number.POSITIVE_INFINITY;
+      return da - db;
+    }
     if (sortBy === 'price-asc') return Number(a.price || 0) - Number(b.price || 0);
     if (sortBy === 'price-desc') return Number(b.price || 0) - Number(a.price || 0);
     if (sortBy === 'likes-desc') return (b.likes || 0) - (a.likes || 0);
@@ -680,7 +862,7 @@ export default function App() {
       dimensions: newArtForm.dimensions ? newArtForm.dimensions.trim() : 'Custom Size',
       description: newArtForm.description ? newArtForm.description.trim() : '',
       imageUrl: normalizeImageUrl(newArtForm.imageUrl),
-      location: (currentUser.location || 'Bengaluru Local').trim(),
+      location: (newArtForm.location || currentUser.location || 'Bengaluru Local').trim(),
       likes: 1,
       featured: false
     };
@@ -691,7 +873,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(artPayload)
       });
-      
+
       const data = await res.json().catch(() => ({}));
 
       if (res.ok && data && (data.id || data._id)) {
@@ -721,7 +903,7 @@ export default function App() {
         setIsAddArtOpen(false);
         setActiveTab('marketplace');
         setIsAuthViewOpen(false);
-        setNewArtForm({ title: '', category: 'Oil Painting', price: '', medium: '', dimensions: '', description: '', imageUrl: '' });
+        setNewArtForm({ title: '', category: 'Oil Painting', price: '', medium: '', dimensions: '', description: '', imageUrl: '', location: '' });
         showNotification("Artwork published & saved to MongoDB Atlas!");
         checkDbStatus(false);
       } else {
@@ -1552,7 +1734,7 @@ export default function App() {
 
       {/* HERO BANNER SECTION (Only shown on Art Gallery & Custom Demands and Bids tabs) */}
       {!isAuthViewOpen && (activeTab === 'marketplace' || activeTab === 'demands') && (() => {
-        const featuredArt = products.find((p) => p.featured) || products[0] || INITIAL_ARTWORKS[0];
+        const featuredArt = productsWithDistance.find((p) => p.featured) || productsWithDistance[0] || INITIAL_ARTWORKS[0];
         return (
       <section className={`relative overflow-hidden border-b transition-colors duration-300 ${theme.heroSection}`}>
         {/* Subtle decorative background ambient glow */}
@@ -1596,7 +1778,7 @@ export default function App() {
                 {isArtist ? (
                   <>
                     <button
-                      onClick={() => setIsAddArtOpen(true)}
+                      onClick={openAddArtModal}
                       className={`px-6 py-3 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition-all hover:scale-[1.02] active:scale-[0.98] ${theme.accentBtn}`}
                     >
                       <Plus className="w-4 h-4" /> List Your Artwork
@@ -1621,7 +1803,7 @@ export default function App() {
                     <button
                       onClick={() => {
                         switchRole('artist');
-                        setIsAddArtOpen(true);
+                        openAddArtModal();
                       }}
                       className={`px-6 py-3 rounded-xl text-xs sm:text-sm font-semibold border flex items-center gap-2 transition-all hover:scale-[1.02] ${theme.secondaryBtn}`}
                     >
@@ -1724,7 +1906,7 @@ export default function App() {
 
               {isArtist ? (
                 <button
-                  onClick={() => setIsAddArtOpen(true)}
+                  onClick={openAddArtModal}
                   className={`px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition shrink-0 ${theme.accentBtn}`}
                 >
                   <Plus className="w-4 h-4" /> List New Artwork
@@ -1757,6 +1939,32 @@ export default function App() {
               onResetFilters={handleResetFilters}
               totalResults={filteredProducts.length}
               isArtist={isArtist}
+              radiusKm={radiusKm}
+              setRadiusKm={setRadiusKm}
+              isRadiusEnabled={isRadiusEnabled}
+              setIsRadiusEnabled={setIsRadiusEnabled}
+              customerLocation={customerLocation}
+              locationStatus={locationStatus}
+              locationError={locationError}
+              isGeocodingLocation={isGeocodingLocation}
+              onRequestLiveLocation={requestLiveLocation}
+              onSearchNeighborhood={handleSearchCustomerNeighborhood}
+              onOpenMapForPin={() => setIsMapOpen(true)}
+              onClearCustomerLocation={handleClearCustomerLocation}
+            />
+
+            {/* Collapsible OpenStreetMap Leaflet Panel above Gallery Cards */}
+            <NeighborhoodMapPanel
+              artworks={filteredProducts}
+              customerLocation={customerLocation}
+              isRadiusEnabled={isRadiusEnabled}
+              radiusKm={radiusKm}
+              isOpen={isMapOpen}
+              onToggleOpen={() => setIsMapOpen((prev) => !prev)}
+              onSelectMapPoint={handleSelectMapPoint}
+              onClearLocation={handleClearCustomerLocation}
+              onQuickView={(art) => setQuickViewProduct(art)}
+              isArtist={isArtist}
             />
 
             {/* Responsive Gallery Grid */}
@@ -1771,6 +1979,11 @@ export default function App() {
               onBuyNow={handleBuyNow}
               onResetFilters={handleResetFilters}
               isArtist={isArtist}
+              hasLiveLocation={Boolean(customerLocation)}
+              isRadiusEnabled={isRadiusEnabled}
+              radiusKm={radiusKm}
+              onExpandRadius={() => setRadiusKm(50)}
+              onShowAllDistances={() => setIsRadiusEnabled(false)}
             />
           </div>
         )}
@@ -2433,8 +2646,27 @@ export default function App() {
                 <span className={`backdrop-blur-md bg-slate-950/80 border border-white/10 text-xs font-bold px-3 py-1 rounded-xl ${isArtist ? 'text-emerald-300' : 'text-amber-400'}`}>
                   {quickViewProduct.category}
                 </span>
-                <span className="backdrop-blur-md bg-slate-950/80 border border-white/10 text-slate-200 text-xs font-medium px-3 py-1 rounded-xl flex items-center gap-1">
-                  <MapPin className={`w-3.5 h-3.5 ${isArtist ? 'text-emerald-300' : 'text-amber-400'}`} /> {quickViewProduct.location}
+                <span className="backdrop-blur-md bg-slate-950/80 border border-white/10 text-slate-200 text-xs font-medium px-3 py-1 rounded-xl flex items-center gap-1 tabular-nums">
+                  <MapPin className={`w-3.5 h-3.5 ${isArtist ? 'text-emerald-300' : 'text-amber-400'}`} />
+                  {quickViewProduct.location}
+                  {(() => {
+                    const liveDist =
+                      typeof quickViewProduct.distanceKm === 'number'
+                        ? quickViewProduct.distanceKm
+                        : customerLocation &&
+                            typeof quickViewProduct.roughLat === 'number' &&
+                            typeof quickViewProduct.roughLng === 'number'
+                          ? calculateDistanceKm(
+                              customerLocation.lat,
+                              customerLocation.lng,
+                              quickViewProduct.roughLat,
+                              quickViewProduct.roughLng
+                            )
+                          : null;
+                    return typeof liveDist === 'number' && Number.isFinite(liveDist)
+                      ? ` · ~${liveDist.toFixed(1)} km away`
+                      : '';
+                  })()}
                 </span>
               </div>
             </div>
@@ -2686,15 +2918,28 @@ export default function App() {
                 </div>
               </div>
 
-              <div>
-                <label className={`text-xs font-semibold block mb-1 ${theme.mutedText}`}>Image URL</label>
-                <input
-                  type="url"
-                  placeholder="https://images.unsplash.com/..."
-                  value={newArtForm.imageUrl}
-                  onChange={e => setNewArtForm({...newArtForm, imageUrl: e.target.value})}
-                  className={`w-full border rounded-xl px-3.5 py-2.5 text-xs focus:outline-none ${theme.input}`}
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className={`text-xs font-semibold block mb-1 ${theme.mutedText}`}>Rough Studio Neighborhood *</label>
+                  <input
+                    required
+                    type="text"
+                    placeholder="e.g. Indiranagar, Bengaluru"
+                    value={newArtForm.location}
+                    onChange={e => setNewArtForm({...newArtForm, location: e.target.value})}
+                    className={`w-full border rounded-xl px-3.5 py-2.5 text-xs focus:outline-none ${theme.input}`}
+                  />
+                </div>
+                <div>
+                  <label className={`text-xs font-semibold block mb-1 ${theme.mutedText}`}>Image URL</label>
+                  <input
+                    type="url"
+                    placeholder="https://images.unsplash.com/..."
+                    value={newArtForm.imageUrl}
+                    onChange={e => setNewArtForm({...newArtForm, imageUrl: e.target.value})}
+                    className={`w-full border rounded-xl px-3.5 py-2.5 text-xs focus:outline-none ${theme.input}`}
+                  />
+                </div>
               </div>
 
               <div>

@@ -1,5 +1,5 @@
 import React from 'react';
-import { MapPin, Heart, Eye, Phone, Sparkles, Filter, ShoppingCart, Zap, Check } from 'lucide-react';
+import { MapPin, Heart, Eye, Phone, Sparkles, Filter, ShoppingCart, Zap, Check, Navigation } from 'lucide-react';
 
 export default function ArtGalleryGrid({
   artworks = [],
@@ -11,7 +11,12 @@ export default function ArtGalleryGrid({
   onAddToCart,
   onBuyNow,
   onResetFilters,
-  isArtist = false
+  isArtist = false,
+  hasLiveLocation = false,
+  isRadiusEnabled = false,
+  radiusKm = 15,
+  onExpandRadius,
+  onShowAllDistances
 }) {
   const formatPrice = (price) => `₹${Number(price).toLocaleString('en-IN')}`;
 
@@ -24,6 +29,9 @@ export default function ArtGalleryGrid({
   const primaryBtn = isArtist
     ? 'bg-emerald-700 hover:bg-emerald-800 text-white shadow-lg shadow-emerald-700/20'
     : 'bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-lg shadow-amber-400/20';
+  const secondaryActionBtn = isArtist
+    ? 'bg-[#faf6f0] hover:bg-stone-100 text-stone-800 border-stone-300'
+    : 'bg-slate-800/80 hover:bg-slate-700 text-slate-200 border-slate-700';
 
   if (artworks.length === 0) {
     return (
@@ -32,19 +40,46 @@ export default function ArtGalleryGrid({
           <Filter className="w-6 h-6" />
         </div>
         <div className="space-y-1.5">
-          <h3 className={`text-lg font-bold ${isArtist ? 'text-stone-900' : 'text-slate-100'}`}>No Handcrafted Pieces Found</h3>
+          <h3 className={`text-lg font-bold ${isArtist ? 'text-stone-900' : 'text-slate-100'}`}>
+            {isRadiusEnabled && hasLiveLocation
+              ? `No Artists Within ${radiusKm} km`
+              : 'No Handcrafted Pieces Found'}
+          </h3>
           <p className={`text-xs sm:text-sm ${isArtist ? 'text-stone-600' : 'text-slate-400'} max-w-sm mx-auto`}>
-            No artworks match your active search keywords, artist selection, or price ceiling.
+            {isRadiusEnabled && hasLiveLocation
+              ? `No neighborhood artists match your active filters within ${radiusKm} km of your selected location.`
+              : 'No artworks match your active search keywords, artist selection, or price ceiling.'}
           </p>
         </div>
-        {onResetFilters && (
-          <button
-            onClick={onResetFilters}
-            className={`${primaryBtn} px-5 py-2.5 rounded-xl text-xs font-extrabold transition`}
-          >
-            Reset All Filters
-          </button>
-        )}
+        <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+          {isRadiusEnabled && hasLiveLocation && radiusKm < 50 && onExpandRadius && (
+            <button
+              type="button"
+              onClick={onExpandRadius}
+              className={`${primaryBtn} px-4 py-2.5 rounded-xl text-xs font-extrabold transition`}
+            >
+              Expand to 50 km
+            </button>
+          )}
+          {isRadiusEnabled && hasLiveLocation && onShowAllDistances && (
+            <button
+              type="button"
+              onClick={onShowAllDistances}
+              className={`${secondaryActionBtn} border px-4 py-2.5 rounded-xl text-xs font-bold transition`}
+            >
+              Show All Distances
+            </button>
+          )}
+          {onResetFilters && (
+            <button
+              type="button"
+              onClick={onResetFilters}
+              className={`${!(isRadiusEnabled && hasLiveLocation) ? primaryBtn : `${secondaryActionBtn} border`} px-5 py-2.5 rounded-xl text-xs font-extrabold transition`}
+            >
+              Reset All Filters
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -55,6 +90,7 @@ export default function ArtGalleryGrid({
         const artId = art.id || art._id;
         const isLiked = !!likedArtworks[artId];
         const cartQty = getCartQty(artId);
+        const hasDistance = typeof art.distanceKm === 'number' && Number.isFinite(art.distanceKm);
         return (
           <div
             key={artId}
@@ -76,6 +112,7 @@ export default function ArtGalleryGrid({
                 <img
                   src={art.imageUrl || '/art-fallback.svg'}
                   alt={art.title}
+                  referrerPolicy="no-referrer"
                   onError={(e) => {
                     e.currentTarget.onerror = null;
                     e.currentTarget.src = '/art-fallback.svg';
@@ -89,7 +126,7 @@ export default function ArtGalleryGrid({
                 {/* Top Left: Glassmorphic Location Tag */}
                 <div className="absolute top-3.5 left-3.5 backdrop-blur-md bg-slate-950/75 border border-white/15 px-3 py-1 rounded-xl text-[11px] font-medium text-slate-100 flex items-center gap-1.5 shadow-lg">
                   <MapPin className={`w-3.5 h-3.5 ${isArtist ? 'text-emerald-400' : 'text-amber-400'} shrink-0`} />
-                  <span className="truncate max-w-[130px]">{art.location}</span>
+                  <span className="truncate max-w-[140px]">{art.location}</span>
                 </div>
 
                 {/* Top Right: Glassmorphic Like Button */}
@@ -141,14 +178,29 @@ export default function ArtGalleryGrid({
               {/* CARD DETAILS */}
               <div className="p-5 space-y-3">
                 <div className="flex justify-between items-start gap-2">
-                  <div className="space-y-0.5">
+                  <div className="space-y-1">
                     <h3
                       onClick={() => onQuickView && onQuickView(art)}
                       className={`font-bold text-base ${isArtist ? 'text-stone-900 group-hover:text-emerald-700' : 'text-slate-100 group-hover:text-amber-400'} transition-colors cursor-pointer leading-snug`}
                     >
                       {art.title}
                     </h3>
-                    <p className={`text-xs ${isArtist ? 'text-stone-500' : 'text-slate-400'}`}>By {art.artist}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className={`text-xs ${isArtist ? 'text-stone-500' : 'text-slate-400'}`}>By {art.artist}</p>
+                      {hasDistance && (
+                        <span
+                          title="Approximate distance from your live location to the artist's rough neighborhood"
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-semibold tabular-nums whitespace-nowrap ${
+                            isArtist
+                              ? 'bg-emerald-700/10 text-emerald-800 border-emerald-700/25'
+                              : 'bg-amber-400/10 text-amber-300 border-amber-400/25'
+                          }`}
+                        >
+                          <Navigation className="w-2.5 h-2.5 shrink-0" />
+                          ~{art.distanceKm.toFixed(1)} km away
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <span className={`text-lg font-black ${accentText} tabular-nums shrink-0`}>
                     {formatPrice(art.price)}
