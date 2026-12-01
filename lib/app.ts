@@ -1,5 +1,5 @@
 import express, { NextFunction, Request, Response } from 'express';
-import crypto from 'crypto';
+import cors from 'cors';
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
@@ -12,408 +12,11 @@ dotenv.config();
 mongoose.set('bufferCommands', false);
 
 const app = express();
-app.set('trust proxy', 1);
-const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
+const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_artisanhub_key_123!';
 const MONGO_URI = (process.env.MONGO_URI || '').trim();
-const SESSION_COOKIE_NAME = 'artisanhub_token';
 
-function cleanEnvVal(val?: string): string {
-  return (val || '').trim().replace(/^(['"])(.*)\1$/, '$2').trim();
-}
-
-function getMsg91Config() {
-  const widgetId = cleanEnvVal(
-    process.env.MSG91_WIDGET_ID ||
-      process.env.VITE_MSG91_WIDGET_ID ||
-      process.env.OTP_WIDGET_ID ||
-      process.env.WIDGET_ID
-  );
-  const tokenAuth = cleanEnvVal(
-    process.env.MSG91_TOKEN_AUTH ||
-      process.env.VITE_MSG91_TOKEN_AUTH ||
-      process.env.MSG91_AUTH_TOKEN ||
-      process.env.TOKEN_AUTH ||
-      process.env.MSG91_TOKEN
-  );
-  const authkey = cleanEnvVal(
-    process.env.MSG91_AUTHKEY ||
-      process.env.MSG91_AUTH_KEY ||
-      process.env.MSG91_API_KEY ||
-      process.env.AUTHKEY
-  );
-  return { widgetId, tokenAuth, authkey };
-}
-
-const GEOCODE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days cache TTL
-const NOMINATIM_MIN_INTERVAL_MS = 1100; // Respect OpenStreetMap Nominatim max 1 req/sec policy
-const NOMINATIM_USER_AGENT = 'ArtisanHub/1.0 (https://artisanhub.local; hyper-local-art-marketplace)';
-
-interface CachedGeocodeResult {
-  lat: number;
-  lng: number;
-  roughLat: number;
-  roughLng: number;
-  roughLocationLabel: string;
-  cachedAt: number;
-}
-
-const geocodeMemoryCache = new Map<string, CachedGeocodeResult>();
-const geocodeInFlight = new Map<
-  string,
-  Promise<
-    | {
-        ok: true;
-        lat: number;
-        lng: number;
-        roughLat: number;
-        roughLng: number;
-        roughLocationLabel: string;
-        roughGeoUpdatedAt: Date;
-      }
-    | { ok: false; rateLimited?: boolean; message: string }
-  >
->();
-
-let lastNominatimCallAt = 0;
-let nominatimQueue: Promise<void> = Promise.resolve();
-
-function scheduleNominatim<T>(fn: () => Promise<T>): Promise<T> {
-  const run = nominatimQueue.then(async () => {
-    const waitMs = Math.max(0, NOMINATIM_MIN_INTERVAL_MS - (Date.now() - lastNominatimCallAt));
-    if (waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
-    lastNominatimCallAt = Date.now();
-    return fn();
-  });
-  nominatimQueue = run.then(
-    () => undefined,
-    () => undefined
-  );
-  return run;
-}
-
-// Round coordinates to ~275m neighborhood centroid granularity to preserve artist privacy
-function toRoughCoord(value: number): number {
-  return Math.round(value * 400) / 400;
-}
-
-function isRoughGeoFresh(record: {
-  roughLat?: number | null;
-  roughLng?: number | null;
-  roughGeoUpdatedAt?: Date | string | null;
-}): boolean {
-  if (typeof record.roughLat !== 'number' || typeof record.roughLng !== 'number') return false;
-  if (!Number.isFinite(record.roughLat) || !Number.isFinite(record.roughLng)) return false;
-  if (!record.roughGeoUpdatedAt) return false;
-  const ts = new Date(record.roughGeoUpdatedAt).getTime();
-  if (!Number.isFinite(ts)) return false;
-  return Date.now() - ts < GEOCODE_CACHE_TTL_MS;
-}
-
-async function geocodeRoughLocation(rawLocation: string): Promise<
-  | {
-      ok: true;
-      lat: number;
-      lng: number;
-      roughLat: number;
-      roughLng: number;
-      roughLocationLabel: string;
-      roughGeoUpdatedAt: Date;
-    }
-  | { ok: false; rateLimited?: boolean; message: string }
-> {
-  const cleanLocation = String(rawLocation || '').trim().slice(0, 200);
-  if (!cleanLocation || cleanLocation.length < 2) {
-    return { ok: false, message: 'Location string is empty or too short.' };
-  }
-
-  // Avoid passing raw coordinate pairs to forward geocoding
-  if (/^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/.test(cleanLocation)) {
-    return { ok: false, message: 'Please provide a neighborhood or city name rather than raw coordinates.' };
-  }
-
-  const cacheKey = cleanLocation.toLowerCase();
-  const cached = geocodeMemoryCache.get(cacheKey);
-  if (cached && Date.now() - cached.cachedAt < GEOCODE_CACHE_TTL_MS) {
-    return {
-      ok: true,
-      lat: cached.lat,
-      lng: cached.lng,
-      roughLat: cached.roughLat,
-      roughLng: cached.roughLng,
-      roughLocationLabel: cached.roughLocationLabel,
-      roughGeoUpdatedAt: new Date(cached.cachedAt)
-    };
-  }
-
-  const existingPromise = geocodeInFlight.get(cacheKey);
-  if (existingPromise) {
-    return existingPromise;
-  }
-
-  const promise = (async () => {
-    try {
-      const fetchCandidate = async (queryStr: string) =>
-        scheduleNominatim(async () => {
-          const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(
-            queryStr
-          )}&limit=1&addressdetails=1&viewbox=77.35,13.20,77.85,12.75&bounded=0`;
-          const res = await fetch(url, {
-            method: 'GET',
-            headers: {
-              Accept: 'application/json',
-              'Accept-Language': 'en',
-              'User-Agent': NOMINATIM_USER_AGENT
-            }
-          });
-          if (res.status === 429) {
-            return { rateLimited: true as const, items: [] as any[] };
-          }
-          if (!res.ok) {
-            return { rateLimited: false as const, items: [] as any[] };
-          }
-          const items = (await res.json().catch(() => [])) as any[];
-          return { rateLimited: false as const, items: Array.isArray(items) ? items : [] };
-        });
-
-      let result = await fetchCandidate(cleanLocation);
-      if (result.rateLimited) {
-        return {
-          ok: false as const,
-          rateLimited: true,
-          message: 'OpenStreetMap geocoding is temporarily busy. Please wait a moment and try again.'
-        };
-      }
-
-      // If bare neighborhood name didn't match, try stripping common suffixes like "Local"
-      if (result.items.length === 0 && /\blocal\b/i.test(cleanLocation)) {
-        const simplified = cleanLocation.replace(/\blocal\b/gi, '').trim();
-        if (simplified.length >= 2) {
-          result = await fetchCandidate(simplified);
-        }
-      }
-
-      const first = result.items[0];
-      const lat = Number(first?.lat);
-      const lng = Number(first?.lon);
-
-      if (Number.isFinite(lat) && Number.isFinite(lng)) {
-        const now = Date.now();
-        const entry: CachedGeocodeResult = {
-          lat,
-          lng,
-          roughLat: toRoughCoord(lat),
-          roughLng: toRoughCoord(lng),
-          roughLocationLabel: String(first?.display_name || cleanLocation),
-          cachedAt: now
-        };
-        geocodeMemoryCache.set(cacheKey, entry);
-        return {
-          ok: true as const,
-          lat: entry.lat,
-          lng: entry.lng,
-          roughLat: entry.roughLat,
-          roughLng: entry.roughLng,
-          roughLocationLabel: entry.roughLocationLabel,
-          roughGeoUpdatedAt: new Date(now)
-        };
-      }
-
-      return {
-        ok: false as const,
-        message: 'Could not locate that neighborhood on OpenStreetMap. Try including the city name (e.g., "Indiranagar, Bengaluru").'
-      };
-    } catch (err: any) {
-      return {
-        ok: false as const,
-        message: err?.message || 'Network error reaching OpenStreetMap Nominatim.'
-      };
-    }
-  })();
-
-  geocodeInFlight.set(cacheKey, promise);
-  try {
-    return await promise;
-  } finally {
-    geocodeInFlight.delete(cacheKey);
-  }
-}
-
+app.use(cors());
 app.use(express.json());
-
-interface AuthUser {
-  id: string;
-  name: string;
-  role: string;
-}
-
-function parseCookie(cookieHeader: string | undefined, name: string): string {
-  if (!cookieHeader) return '';
-  const parts = cookieHeader.split(';');
-  for (const part of parts) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    if (key === name) {
-      try {
-        return decodeURIComponent(part.slice(idx + 1).trim());
-      } catch {
-        return part.slice(idx + 1).trim();
-      }
-    }
-  }
-  return '';
-}
-
-function signSessionToken(user: { id: string; name: string; role: string }): string {
-  return jwt.sign(
-    { id: String(user.id), name: String(user.name || ''), role: String(user.role || 'buyer') },
-    JWT_SECRET,
-    { expiresIn: '7d' }
-  );
-}
-
-function setAuthCookie(res: Response, req: Request, token: string) {
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
-    'HttpOnly',
-    'Path=/',
-    'Max-Age=604800'
-  ];
-  if (isHttps) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
-  }
-  res.setHeader('Set-Cookie', parts.join('; '));
-}
-
-function clearAuthCookie(res: Response, req: Request) {
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const parts = [
-    `${SESSION_COOKIE_NAME}=`,
-    'HttpOnly',
-    'Path=/',
-    'Max-Age=0'
-  ];
-  if (isHttps) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
-  }
-  res.setHeader('Set-Cookie', parts.join('; '));
-}
-
-function verifyMutationOrigin(req: Request): boolean {
-  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return true;
-  if (req.headers['x-requested-with']) return true;
-  const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
-  if (!origin || !host) return false;
-  try {
-    return new URL(origin).host === host;
-  } catch {
-    return false;
-  }
-}
-
-async function getAuthenticatedUser(req: Request): Promise<AuthUser | null> {
-  const authHeader = req.headers.authorization || '';
-  let token = '';
-  let fromCookie = false;
-
-  if (authHeader.startsWith('Bearer ')) {
-    token = authHeader.slice(7).trim();
-  } else {
-    token = parseCookie(req.headers.cookie, SESSION_COOKIE_NAME);
-    fromCookie = Boolean(token);
-  }
-
-  if (!token) return null;
-  if (fromCookie && !verifyMutationOrigin(req)) return null;
-
-  try {
-    const decoded = jwt.verify(token, JWT_SECRET) as { id?: string; name?: string; role?: string };
-    if (!decoded?.id) return null;
-
-    const uid = String(decoded.id);
-    if (uid === 'usr-101' || uid === 'usr-art-1') {
-      const storedDemo = demoProfileOverrides.get(uid);
-      return {
-        id: uid,
-        name: storedDemo?.name || decoded.name || (uid === 'usr-art-1' ? 'Rohan Verma' : 'Ananya Sharma'),
-        role: decoded.role || (uid === 'usr-art-1' ? 'artist' : 'buyer')
-      };
-    }
-
-    const ready = await ensureMongoReady();
-    if (!ready) {
-      const memUser = memStore.users.find((u) => String(u.id) === uid);
-      return {
-        id: uid,
-        name: memUser?.name || decoded.name || '',
-        role: memUser?.role || decoded.role || 'buyer'
-      };
-    }
-
-    if (mongoose.Types.ObjectId.isValid(uid)) {
-      const dbUser = await User.findById(uid).select('name role');
-      if (dbUser) {
-        return {
-          id: uid,
-          name: dbUser.name || decoded.name || '',
-          role: dbUser.role || decoded.role || 'buyer'
-        };
-      }
-    }
-
-    return {
-      id: uid,
-      name: decoded.name || '',
-      role: decoded.role || 'buyer'
-    };
-  } catch {
-    return null;
-  }
-}
-
-const DEFAULT_ARTWORK_IMAGE =
-  'https://images.unsplash.com/photo-1547891654-e66ed7ebb968?auto=format&fit=crop&w=800&q=80';
-const DEFAULT_AUCTION_IMAGE =
-  'https://images.unsplash.com/photo-1582555172866-f73bb12a2ab3?auto=format&fit=crop&w=800&q=80';
-
-function normalizeArtworkImageUrl(rawUrl?: string, fallback = DEFAULT_ARTWORK_IMAGE): string {
-  const trimmed = (rawUrl || '').trim();
-  if (!trimmed) return fallback;
-
-  // Unwrap Google Images search result links (?imgurl=...) to the actual image URL
-  if (/google\.[^/]+\/imgres/i.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      const inner = parsed.searchParams.get('imgurl');
-      if (inner && /^https?:\/\//i.test(inner)) {
-        return inner;
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  // Replace known 404 Unsplash URLs from earlier seed templates
-  if (trimmed.includes('photo-1579783902614-a3fb3927b675')) {
-    return DEFAULT_ARTWORK_IMAGE;
-  }
-  if (trimmed.includes('photo-1561839561-b13bcfe95249')) {
-    return DEFAULT_AUCTION_IMAGE;
-  }
-
-  if (/^(https?:\/\/|\/|data:image\/)/i.test(trimmed)) {
-    return trimmed;
-  }
-  return fallback;
-}
 
 const SEED_ARTWORKS = [
   {
@@ -424,7 +27,7 @@ const SEED_ARTWORKS = [
     medium: 'Canvas & Oil',
     dimensions: '24x36 in',
     location: 'Indiranagar, Bengaluru',
-    imageUrl: DEFAULT_ARTWORK_IMAGE,
+    imageUrl: 'https://images.unsplash.com/photo-1579783902614-a3fb3927b675?auto=format&fit=crop&w=800&q=80',
     description:
       'Hand-painted serene sunset depiction of the Western Ghats range using thick palette knife technique with high-grade European pigments.',
     likes: 42,
@@ -504,7 +107,6 @@ const SEED_ARTWORKS = [
 
 const SEED_REQUESTS = [
   {
-    buyerId: 'usr-aditya-rao',
     buyerName: 'Aditya Rao',
     title: 'Custom Abstract Canvas for Living Room',
     category: 'Modern Art',
@@ -538,7 +140,7 @@ const SEED_AUCTIONS = [
     currentBid: 28000,
     startingBid: 15000,
     endTime: new Date(Date.now() + 86400000),
-    imageUrl: DEFAULT_AUCTION_IMAGE,
+    imageUrl: 'https://images.unsplash.com/photo-1561839561-b13bcfe95249?auto=format&fit=crop&w=800&q=80',
     bidsCount: 12
   },
   {
@@ -562,31 +164,8 @@ interface MemUser {
   role: string;
   name: string;
   location: string;
-  roughLat: number | null;
-  roughLng: number | null;
-  roughLocationLabel: string;
-  roughGeoUpdatedAt: string | null;
   bio: string;
   isVerified: boolean;
-}
-
-const demoProfileOverrides = new Map<string, { name?: string; bio?: string; location?: string; roughLat?: number | null; roughLng?: number | null }>();
-const demoPasswordOverrides = new Map<string, string>();
-const consumedOtpTokens = new Map<string, number>();
-
-function isOtpTokenConsumed(jti?: string): boolean {
-  if (!jti) return false;
-  const now = Date.now();
-  for (const [k, exp] of consumedOtpTokens.entries()) {
-    if (exp < now) consumedOtpTokens.delete(k);
-  }
-  return consumedOtpTokens.has(jti);
-}
-
-function consumeOtpToken(jti?: string) {
-  if (jti) {
-    consumedOtpTokens.set(jti, Date.now() + 20 * 60 * 1000);
-  }
 }
 
 const memStore = {
@@ -595,10 +174,6 @@ const memStore = {
     id: `art-${i + 1}`,
     _id: `art-${i + 1}`,
     ...art,
-    roughLat: null as number | null,
-    roughLng: null as number | null,
-    roughLocationLabel: '',
-    roughGeoUpdatedAt: null as string | null,
     createdAt: new Date(Date.now() - i * 60000).toISOString()
   })),
   requests: SEED_REQUESTS.map((req, i) => ({
@@ -634,21 +209,16 @@ function resolveDatabaseName(): string {
   if (!raw || raw.includes('://') || /[/\\.\s"$*<>:|?@]/.test(raw)) {
     return 'artisanhub';
   }
-  return raw.toLowerCase();
+  return raw;
 }
 
-let activeDbName = resolveDatabaseName();
+const DB_NAME = resolveDatabaseName();
 
 const globalForMongo = globalThis as typeof globalThis & {
   __mongoConnectPromise?: Promise<typeof mongoose> | null;
   __mongoSeeded?: boolean;
+  __mongoDisabled?: boolean;
 };
-
-function extractExistingDbCase(err: any): string | null {
-  const msg = String(err?.message || err?.errmsg || '');
-  const match = msg.match(/already have:\s*\[([^\]]+)\]/i);
-  return match?.[1]?.trim() || null;
-}
 
 async function seedIfEmpty() {
   if (globalForMongo.__mongoSeeded || mongoose.connection.readyState !== 1) return;
@@ -666,22 +236,13 @@ async function seedIfEmpty() {
       await Auction.insertMany(SEED_AUCTIONS);
     }
     globalForMongo.__mongoSeeded = true;
-  } catch (e: any) {
-    const existingDb = extractExistingDbCase(e);
-    if (existingDb && existingDb !== activeDbName) {
-      console.warn(`Switching MongoDB database casing from "${activeDbName}" to "${existingDb}"`);
-      activeDbName = existingDb;
-      globalForMongo.__mongoConnectPromise = null;
-      await mongoose.disconnect().catch(() => {});
-      await ensureMongoReady();
-      return;
-    }
-    console.warn('Seed check error:', e?.message || e);
+  } catch {
+    // ignore seed errors
   }
 }
 
 export async function ensureMongoReady(): Promise<boolean> {
-  if (!MONGO_URI) {
+  if (!MONGO_URI || globalForMongo.__mongoDisabled) {
     return false;
   }
 
@@ -689,66 +250,35 @@ export async function ensureMongoReady(): Promise<boolean> {
     return true;
   }
 
-  // If connection dropped, closed, or is disconnecting, clear any stale cached promise
-  if (mongoose.connection.readyState !== 2) {
-    globalForMongo.__mongoConnectPromise = null;
-    if (mongoose.connection.readyState === 3) {
-      await mongoose.disconnect().catch(() => {});
-    }
-  }
-
-  const connectOnce = async (): Promise<boolean> => {
-    if (mongoose.connection.readyState === 1) return true;
-
-    if (!globalForMongo.__mongoConnectPromise) {
-      globalForMongo.__mongoConnectPromise = mongoose
-        .connect(MONGO_URI, {
-          dbName: activeDbName,
-          serverSelectionTimeoutMS: 10000,
-          connectTimeoutMS: 10000,
-          socketTimeoutMS: 45000,
-          maxPoolSize: 10
-        })
-        .then(async (conn) => {
-          console.log(`✅ Connected to MongoDB Atlas (Database: ${mongoose.connection.name})`);
-          await seedIfEmpty();
-          return conn;
-        })
-        .catch((err) => {
-          globalForMongo.__mongoConnectPromise = null;
-          console.error('❌ MongoDB Atlas connection error:', err?.message || err);
-          throw err;
-        });
-    }
-
-    try {
-      await globalForMongo.__mongoConnectPromise;
-      const connected = mongoose.connection.readyState === 1;
-      if (!connected) {
+  if (!globalForMongo.__mongoConnectPromise) {
+    globalForMongo.__mongoConnectPromise = mongoose
+      .connect(MONGO_URI, {
+        dbName: DB_NAME,
+        serverSelectionTimeoutMS: 2500,
+        connectTimeoutMS: 2500
+      })
+      .then(async (conn) => {
+        console.log(`Connected to MongoDB (Database: ${mongoose.connection.name})`);
+        await seedIfEmpty();
+        return conn;
+      })
+      .catch(() => {
+        globalForMongo.__mongoDisabled = true;
         globalForMongo.__mongoConnectPromise = null;
-      }
-      return connected;
-    } catch {
-      globalForMongo.__mongoConnectPromise = null;
-      return false;
-    }
-  };
-
-  if (await connectOnce()) {
-    return true;
+        console.log('ArtisanHub running with in-memory data store.');
+        throw new Error('MongoDB disabled');
+      });
   }
 
-  // Retry once on transient serverless cold-start or Atlas handshake failure
-  return connectOnce();
+  try {
+    await globalForMongo.__mongoConnectPromise;
+    return mongoose.connection.readyState === 1;
+  } catch {
+    return false;
+  }
 }
 
 mongoose.connection.on('disconnected', () => {
-  globalForMongo.__mongoConnectPromise = null;
-});
-mongoose.connection.on('close', () => {
-  globalForMongo.__mongoConnectPromise = null;
-});
-mongoose.connection.on('error', () => {
   globalForMongo.__mongoConnectPromise = null;
 });
 
@@ -772,14 +302,14 @@ app.get('/api/db-status', async (_req: Request, res: Response) => {
   }
 
   res.json({
-    connected: mongoReady,
+    connected: true,
     mode: mongoReady ? 'mongodb' : 'in-memory',
     database: mongoReady
       ? mongoose.connection.name && !mongoose.connection.name.includes('://')
         ? mongoose.connection.name
-        : activeDbName
-      : `${activeDbName} (in-memory)`,
-    host: mongoReady ? mongoose.connection.host || 'MongoDB Atlas' : 'local-memory',
+        : DB_NAME
+      : `${DB_NAME} (in-memory)`,
+    host: mongoReady ? mongoose.connection.host || 'MongoDB' : 'local-memory',
     userCount,
     artCount,
     requestCount,
@@ -787,312 +317,14 @@ app.get('/api/db-status', async (_req: Request, res: Response) => {
   });
 });
 
-// ==================== OTP & AUTH ROUTES ====================
-
-app.get('/api/otp/config', (_req: Request, res: Response) => {
-  const { widgetId, tokenAuth, authkey } = getMsg91Config();
-  return res.json({
-    configured: Boolean(widgetId && tokenAuth),
-    widgetId,
-    tokenAuth,
-    hasAuthKey: Boolean(authkey)
-  });
-});
-
-function extractVerifiedIdentifier(data: any): string {
-  const rawMsg = data?.message;
-  const nestedId =
-    data?.data?.mobile ||
-    data?.data?.email ||
-    data?.data?.identifier ||
-    data?.mobile ||
-    data?.email ||
-    data?.identifier ||
-    (typeof rawMsg === 'object' && rawMsg !== null
-      ? rawMsg.mobile || rawMsg.email || rawMsg.identifier
-      : '');
-  const msgString =
-    typeof rawMsg === 'string' && !/^(otp|access token)?\s*verified(\s+successfully)?$/i.test(rawMsg.trim())
-      ? rawMsg.trim()
-      : '';
-  return String(nestedId || msgString || '').trim();
-}
-
-async function verifyAccessTokenWithMsg91(
-  accessToken: string,
-  config: { widgetId: string; tokenAuth: string; authkey: string }
-): Promise<
-  | { ok: true; verifiedIdentifier: string }
-  | { ok: false; status: number; message: string; code: string }
-> {
-  const { widgetId, tokenAuth, authkey } = config;
-  const attempts: Array<{ url: string; headers: Record<string, string>; body: Record<string, string> }> = authkey
-    ? [
-        {
-          url: 'https://api.msg91.com/api/v5/widget/verifyAccessToken',
-          headers: { Accept: 'application/json', 'Content-Type': 'application/json', authkey },
-          body: { 'access-token': accessToken }
-        },
-        {
-          url: 'https://control.msg91.com/api/v5/widget/verifyAccessToken',
-          headers: { Accept: 'application/json', 'Content-Type': 'application/json', authkey },
-          body: { authkey, 'access-token': accessToken }
-        }
-      ]
-    : [
-        {
-          url: 'https://api.msg91.com/api/v5/widget/verifyAccessToken',
-          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          body: { widgetId, tokenAuth, 'access-token': accessToken }
-        }
-      ];
-
-  let lastStatus = 401;
-  let lastData: any = {};
-
-  for (const attempt of attempts) {
-    const res = await fetch(attempt.url, {
-      method: 'POST',
-      headers: attempt.headers,
-      body: JSON.stringify(attempt.body)
-    });
-    const data: any = await res.json().catch(() => ({}));
-    lastStatus = res.status;
-    lastData = data;
-    if (res.ok && data?.type === 'success' && data?.message) {
-      const verifiedIdentifier = extractVerifiedIdentifier(data);
-      if (verifiedIdentifier) {
-        return { ok: true, verifiedIdentifier };
-      }
-    }
-  }
-
-  console.warn('MSG91 verifyAccessToken failed:', lastStatus, lastData);
-  const rawErr =
-    (typeof lastData?.message === 'string' && lastData.message) ||
-    lastData?.error ||
-    `MSG91 OTP token verification failed (HTTP ${lastStatus}).`;
-  return {
-    ok: false,
-    status: lastStatus,
-    message: rawErr,
-    code: String(lastData?.code || '').trim()
-  };
-}
-
-app.post('/api/auth/verify-otp-code', async (req: Request, res: Response) => {
-  try {
-    const otp = String(req.body?.otp || '').trim();
-    const reqId = String(req.body?.reqId || '').trim();
-    const expectedIdentifier = String(req.body?.identifier || '').trim();
-
-    if (!otp || !reqId) {
-      return res.status(400).json({ message: 'OTP code and MSG91 request ID are required.' });
-    }
-    if (!expectedIdentifier) {
-      return res.status(400).json({ message: 'Phone number or email identifier is required.' });
-    }
-
-    const config = getMsg91Config();
-    if (!config.widgetId || !config.tokenAuth) {
-      return res.status(503).json({
-        message: 'MSG91_WIDGET_ID and MSG91_TOKEN_AUTH are not configured on the server.'
-      });
-    }
-
-    // Verify the OTP directly from backend against MSG91 Widget API using widgetId + tokenAuth
-    const verifyRes = await fetch('https://api.msg91.com/api/v5/widget/verifyOtp', {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        tokenAuth: config.tokenAuth
-      },
-      body: JSON.stringify({
-        tokenAuth: config.tokenAuth,
-        widgetId: config.widgetId,
-        otp,
-        reqId
-      })
-    });
-
-    const data: any = await verifyRes.json().catch(() => ({}));
-    const isSuccess =
-      verifyRes.ok &&
-      (data?.type === 'success' || /otp verified successfully/i.test(String(data?.message || '')));
-
-    if (!isSuccess) {
-      const errMsg =
-        (typeof data?.message === 'string' && data.message) ||
-        data?.error ||
-        (Array.isArray(data?.errors) ? data.errors[0]?.message || data.errors[0] : '') ||
-        'Invalid or expired OTP. Please check the code and try again.';
-      return res.status(401).json({ message: errMsg });
-    }
-
-    const rawJwt =
-      data?.['access-token'] ||
-      data?.accessToken ||
-      data?.token ||
-      (typeof data?.message === 'string' && data.message.trim().split('.').length === 3
-        ? data.message.trim()
-        : '');
-
-    let verifiedIdentifier = '';
-
-    // If authkey is also configured and passes, use MSG91 verifyAccessToken as an extra check
-    if (rawJwt && config.authkey) {
-      const tokenCheck = await verifyAccessTokenWithMsg91(rawJwt, config);
-      if (tokenCheck.ok) {
-        verifiedIdentifier = tokenCheck.verifiedIdentifier;
-      }
-    }
-
-    // Check any identifier claims inside the JWT returned directly from api.msg91.com over TLS
-    if (!verifiedIdentifier && rawJwt) {
-      const decodedPayload = jwt.decode(rawJwt) as Record<string, any> | null;
-      const claimId = String(
-        decodedPayload?.mobile ||
-          decodedPayload?.phone ||
-          decodedPayload?.mobileNumber ||
-          decodedPayload?.email ||
-          decodedPayload?.identifier ||
-          ''
-      ).trim();
-      if (claimId) {
-        verifiedIdentifier = claimId;
-      }
-    }
-
-    if (verifiedIdentifier) {
-      const isEmail = expectedIdentifier.includes('@');
-      const matches = isEmail
-        ? normalizeEmail(verifiedIdentifier) === normalizeEmail(expectedIdentifier)
-        : phoneMatches(verifiedIdentifier, expectedIdentifier);
-      if (!matches) {
-        return res.status(403).json({
-          message: 'Verified OTP identifier does not match the submitted phone number or email.'
-        });
-      }
-    } else {
-      verifiedIdentifier = expectedIdentifier;
-    }
-
-    const otpVerificationToken = jwt.sign(
-      {
-        otpVerified: true,
-        identifier: verifiedIdentifier,
-        jti: crypto.randomUUID()
-      },
-      JWT_SECRET,
-      { expiresIn: '15m' }
-    );
-
-    return res.json({
-      verified: true,
-      identifier: verifiedIdentifier,
-      otpVerificationToken
-    });
-  } catch (err: any) {
-    console.error('MSG91 verifyOtp error:', err);
-    return res.status(500).json({ message: err?.message || 'Failed to verify OTP with MSG91.' });
-  }
-});
-
-app.post('/api/auth/verify-otp-token', async (req: Request, res: Response) => {
-  try {
-    const accessToken = (req.body?.accessToken || req.body?.['access-token'] || '').trim();
-    const expectedIdentifier = (req.body?.identifier || '').trim();
-
-    if (!accessToken) {
-      return res.status(400).json({ message: 'MSG91 access token is required.' });
-    }
-
-    const config = getMsg91Config();
-    if (!config.authkey && (!config.widgetId || !config.tokenAuth)) {
-      return res.status(503).json({
-        message: 'MSG91 credentials (MSG91_AUTHKEY or MSG91_WIDGET_ID/MSG91_TOKEN_AUTH) are not configured on the server.'
-      });
-    }
-
-    const result = await verifyAccessTokenWithMsg91(accessToken, config);
-    if (!result.ok) {
-      if (!config.authkey && /auth|201|401/i.test(`${result.message} ${result.code}`)) {
-        return res.status(503).json({
-          message:
-            'Server is missing MSG91_AUTHKEY in Secrets. MSG91 requires your account Authkey (MSG91 Dashboard → Authkey) to verify OTP tokens on the backend.'
-        });
-      }
-
-      if (config.authkey && config.tokenAuth && config.authkey === config.tokenAuth) {
-        return res.status(401).json({
-          message:
-            'MSG91_AUTHKEY in Secrets is set to the same value as MSG91_TOKEN_AUTH. Replace MSG91_AUTHKEY with your account Authkey from MSG91 Dashboard → Authkey.'
-        });
-      }
-
-      if (result.code === '207') {
-        return res.status(401).json({
-          message:
-            'MSG91 error 207 (Invalid authentication key): verify MSG91_AUTHKEY in Secrets matches an active Authkey from MSG91 Dashboard → Authkey (not your widget tokenAuth), with Admin/Owner rule and IP Security off.'
-        });
-      }
-
-      if (config.authkey && /auth|ip|whitelist|201|401|418/i.test(`${result.message} ${result.code}`)) {
-        return res.status(401).json({
-          message: `MSG91 verification failed (${result.message}). Verify MSG91_AUTHKEY in Secrets and disable IP Security/Whitelisting in MSG91 Dashboard → Authkey.`
-        });
-      }
-
-      return res.status(401).json({ message: result.message });
-    }
-
-    const verifiedIdentifier = result.verifiedIdentifier;
-
-    if (!expectedIdentifier) {
-      return res.status(400).json({ message: 'Phone number or email identifier is required.' });
-    }
-
-    const isEmail = expectedIdentifier.includes('@');
-    const matches = isEmail
-      ? normalizeEmail(verifiedIdentifier) === normalizeEmail(expectedIdentifier)
-      : phoneMatches(verifiedIdentifier, expectedIdentifier);
-    if (!matches) {
-      return res.status(403).json({
-        message: 'Verified OTP identifier does not match the submitted phone number or email.'
-      });
-    }
-
-    const otpVerificationToken = jwt.sign(
-      {
-        otpVerified: true,
-        identifier: verifiedIdentifier,
-        jti: crypto.randomUUID()
-      },
-      JWT_SECRET,
-      { expiresIn: '15m' }
-    );
-
-    return res.json({
-      verified: true,
-      identifier: verifiedIdentifier,
-      otpVerificationToken
-    });
-  } catch (err: any) {
-    console.error('MSG91 verifyAccessToken error:', err);
-    return res.status(500).json({ message: err?.message || 'Failed to verify OTP with MSG91.' });
-  }
-});
+// ==================== AUTH ROUTES ====================
 
 app.post('/api/auth/register', async (req: Request, res: Response) => {
   try {
-    const { phone, email, password, role, name, location, bio, otpVerificationToken } = req.body;
+    const { phone, email, password, role, name, location, bio } = req.body;
 
-    if (typeof password !== 'string' || !password) {
+    if (!password) {
       return res.status(400).json({ message: 'Password is required' });
-    }
-    if ((phone !== undefined && typeof phone !== 'string') || (email !== undefined && typeof email !== 'string')) {
-      return res.status(400).json({ message: 'Invalid phone or email format' });
     }
     if (!phone && !email) {
       return res.status(400).json({ message: 'Phone or Email is required' });
@@ -1100,64 +332,10 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
 
     const normEmail = email ? normalizeEmail(email) : null;
     const cleanPh = phone ? phone.trim() : null;
-    const targetRole = typeof role === 'string' && (role === 'artist' || role === 'buyer') ? role : 'buyer';
-
-    if (typeof otpVerificationToken !== 'string' || !otpVerificationToken) {
-      return res.status(403).json({
-        message: 'OTP verification is required before creating an account.'
-      });
-    }
-
-    let verifiedOtpJti: string | undefined;
-    try {
-      const decoded = jwt.verify(otpVerificationToken, JWT_SECRET) as {
-        otpVerified?: boolean;
-        identifier?: string;
-        jti?: string;
-      };
-      if (!decoded?.otpVerified || !decoded?.identifier || isOtpTokenConsumed(decoded.jti)) {
-        return res.status(403).json({ message: 'Invalid or already used OTP verification proof. Please verify OTP again.' });
-      }
-      const matchesSubmitted = cleanPh
-        ? phoneMatches(decoded.identifier, cleanPh)
-        : normEmail
-          ? normalizeEmail(decoded.identifier) === normEmail
-          : false;
-      if (!matchesSubmitted) {
-        return res.status(403).json({
-          message: 'Verified phone/email does not match registration details. Please re-verify OTP.'
-        });
-      }
-      verifiedOtpJti = decoded.jti;
-    } catch {
-      return res.status(403).json({
-        message: 'OTP verification expired or invalid. Please verify your OTP again.'
-      });
-    }
-
-    const cleanLocation = (location && location.trim()) || 'Bengaluru Local';
-    const geoRes = await geocodeRoughLocation(cleanLocation);
-    const roughFields = geoRes.ok
-      ? {
-          roughLat: geoRes.roughLat,
-          roughLng: geoRes.roughLng,
-          roughLocationLabel: geoRes.roughLocationLabel,
-          roughGeoUpdatedAt: geoRes.roughGeoUpdatedAt
-        }
-      : {
-          roughLat: null,
-          roughLng: null,
-          roughLocationLabel: '',
-          roughGeoUpdatedAt: null
-        };
+    const targetRole = role || 'buyer';
 
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({
-          message: 'MongoDB Atlas is temporarily unavailable. Please retry in a moment.'
-        });
-      }
       const existing = memStore.users.find(
         (u) =>
           u.role === targetRole &&
@@ -1177,19 +355,13 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
         password: hashedPassword,
         role: targetRole,
         name: (name && name.trim()) || (targetRole === 'artist' ? 'Master Artisan' : 'Art Connoisseur'),
-        location: cleanLocation,
-        roughLat: roughFields.roughLat,
-        roughLng: roughFields.roughLng,
-        roughLocationLabel: roughFields.roughLocationLabel,
-        roughGeoUpdatedAt: roughFields.roughGeoUpdatedAt ? roughFields.roughGeoUpdatedAt.toISOString() : null,
+        location: (location && location.trim()) || 'Bengaluru Local',
         bio: bio || '',
         isVerified: true
       };
       memStore.users.push(newUser);
-      consumeOtpToken(verifiedOtpJti);
 
-      const token = signSessionToken(newUser);
-      setAuthCookie(res, req, token);
+      const token = jwt.sign({ id: newUser.id, role: newUser.role }, JWT_SECRET, { expiresIn: '7d' });
       return res.status(201).json({
         token,
         user: {
@@ -1199,9 +371,6 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
           phone: newUser.phone,
           email: newUser.email,
           location: newUser.location,
-          roughLat: newUser.roughLat,
-          roughLng: newUser.roughLng,
-          roughLocationLabel: newUser.roughLocationLabel,
           bio: newUser.bio,
           isVerified: newUser.isVerified
         }
@@ -1239,18 +408,12 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       password: hashedPassword,
       role: targetRole,
       name: (name && name.trim()) || (targetRole === 'artist' ? 'Master Artisan' : 'Art Connoisseur'),
-      location: cleanLocation,
-      roughLat: roughFields.roughLat,
-      roughLng: roughFields.roughLng,
-      roughLocationLabel: roughFields.roughLocationLabel,
-      roughGeoUpdatedAt: roughFields.roughGeoUpdatedAt,
+      location: (location && location.trim()) || 'Bengaluru Local',
       bio: bio || '',
       isVerified: true
     });
-    consumeOtpToken(verifiedOtpJti);
 
-    const token = signSessionToken({ id: user._id.toString(), name: user.name, role: user.role });
-    setAuthCookie(res, req, token);
+    const token = jwt.sign({ id: user._id, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
     return res.status(201).json({
       token,
       user: {
@@ -1260,9 +423,6 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
         phone: user.phone,
         email: user.email,
         location: user.location,
-        roughLat: user.roughLat ?? null,
-        roughLng: user.roughLng ?? null,
-        roughLocationLabel: user.roughLocationLabel || '',
         bio: user.bio,
         isVerified: user.isVerified
       }
@@ -1273,149 +433,12 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
-  try {
-    const { phone, email, role, newPassword, otpVerificationToken } = req.body || {};
-
-    if (typeof newPassword !== 'string' || newPassword.length < 6) {
-      return res.status(400).json({ message: 'Please provide a new password with at least 6 characters.' });
-    }
-    if ((phone !== undefined && typeof phone !== 'string') || (email !== undefined && typeof email !== 'string')) {
-      return res.status(400).json({ message: 'Invalid phone or email format.' });
-    }
-    if (!phone && !email) {
-      return res.status(400).json({ message: 'Registered mobile number or email is required.' });
-    }
-    if (typeof otpVerificationToken !== 'string' || !otpVerificationToken) {
-      return res.status(403).json({ message: 'OTP verification is required before resetting your password.' });
-    }
-
-    const cleanPh = phone ? phone.trim() : null;
-    const normEmail = email ? normalizeEmail(email) : null;
-    const targetRole = typeof role === 'string' && (role === 'artist' || role === 'buyer') ? role : undefined;
-
-    let verifiedOtpJti: string | undefined;
-    try {
-      const decoded = jwt.verify(otpVerificationToken, JWT_SECRET) as {
-        otpVerified?: boolean;
-        identifier?: string;
-        jti?: string;
-      };
-      if (!decoded?.otpVerified || !decoded?.identifier || isOtpTokenConsumed(decoded.jti)) {
-        return res.status(403).json({
-          message: 'Invalid or already used OTP verification proof. Please verify OTP again.'
-        });
-      }
-      const matchesSubmitted = cleanPh
-        ? phoneMatches(decoded.identifier, cleanPh)
-        : normEmail
-          ? normalizeEmail(decoded.identifier) === normEmail
-          : false;
-      if (!matchesSubmitted) {
-        return res.status(403).json({
-          message: 'Verified phone/email does not match the account identifier. Please re-verify OTP.'
-        });
-      }
-      verifiedOtpJti = decoded.jti;
-    } catch {
-      return res.status(403).json({
-        message: 'OTP verification expired or invalid. Please verify your OTP again.'
-      });
-    }
-
-    const isDemoBuyer =
-      (!targetRole || targetRole === 'buyer') &&
-      ((cleanPh && cleanDigits(cleanPh).endsWith('9876543210')) || normEmail === 'ananya.buyer@artisanhub.in');
-    const isDemoArtist =
-      (!targetRole || targetRole === 'artist') &&
-      ((cleanPh && cleanDigits(cleanPh).endsWith('9845011223')) || normEmail === 'rohan.artist@artisanhub.in');
-
-    if (isDemoBuyer || isDemoArtist) {
-      const demoId = isDemoArtist ? 'usr-art-1' : 'usr-101';
-      const hashed = await bcrypt.hash(newPassword, 10);
-      demoPasswordOverrides.set(demoId, hashed);
-      consumeOtpToken(verifiedOtpJti);
-      return res.json({
-        ok: true,
-        message: 'Password reset successfully! Please sign in with your new password.'
-      });
-    }
-
-    const ready = await ensureMongoReady();
-    if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({
-          message: 'MongoDB Atlas is temporarily unavailable. Please retry in a moment.'
-        });
-      }
-      const memUser = memStore.users.find(
-        (u) =>
-          (!targetRole || u.role === targetRole) &&
-          ((cleanPh && phoneMatches(u.phone, cleanPh)) || (normEmail && u.email === normEmail))
-      );
-      if (!memUser) {
-        return res.status(404).json({
-          message: `No ${targetRole || ''} account found for this ${cleanPh ? 'mobile number' : 'email'}. Please register first.`
-        });
-      }
-      memUser.password = await bcrypt.hash(newPassword, 10);
-      memUser.isVerified = true;
-      consumeOtpToken(verifiedOtpJti);
-      return res.json({
-        ok: true,
-        message: 'Password reset successfully! Please sign in with your new password.'
-      });
-    }
-
-    const query: any = {};
-    if (targetRole) query.role = targetRole;
-    if (cleanPh) {
-      const digits = cleanDigits(cleanPh);
-      const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
-      if (last10.length > 0) {
-        const flexibleRegex = last10.split('').join('[\\s-]*');
-        query.$or = [
-          { phone: cleanPh },
-          { phone: { $regex: flexibleRegex + '$', $options: 'i' } }
-        ];
-      } else {
-        query.phone = cleanPh;
-      }
-    } else if (normEmail) {
-      query.email = normEmail;
-    }
-
-    const user = await User.findOne(query);
-    if (!user) {
-      return res.status(404).json({
-        message: `No ${targetRole || ''} account found for this ${cleanPh ? 'mobile number' : 'email'}. Please register first.`
-      });
-    }
-
-    user.password = await bcrypt.hash(newPassword, 10);
-    user.isVerified = true;
-    await user.save();
-    consumeOtpToken(verifiedOtpJti);
-
-    return res.json({
-      ok: true,
-      message: 'Password reset successfully! Please sign in with your new password.'
-    });
-  } catch (err: any) {
-    console.error('Reset password error:', err);
-    return res.status(500).json({ message: err.message || 'Failed to reset password.' });
-  }
-});
-
 app.post('/api/auth/login', async (req: Request, res: Response) => {
   try {
     const { phone, email, password, role } = req.body;
 
-    if (typeof password !== 'string' || !password) {
+    if (!password) {
       return res.status(400).json({ message: 'Password is required' });
-    }
-    if ((phone !== undefined && typeof phone !== 'string') || (email !== undefined && typeof email !== 'string')) {
-      return res.status(400).json({ message: 'Invalid phone or email format' });
     }
     if (!phone && !email) {
       return res.status(400).json({ message: 'Phone or Email is required' });
@@ -1424,52 +447,30 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     const normEmail = email ? normalizeEmail(email) : '';
     const cleanPh = phone ? phone.trim() : '';
 
-    const demoBuyerTarget = cleanDigits(cleanPh) === '9876543210' || normEmail === 'ananya.buyer@artisanhub.in';
-    const demoArtistTarget = cleanDigits(cleanPh) === '9845011223' || normEmail === 'rohan.artist@artisanhub.in';
-    const buyerResetHash = demoPasswordOverrides.get('usr-101');
-    const artistResetHash = demoPasswordOverrides.get('usr-art-1');
-
     const isDemoBuyer =
-      demoBuyerTarget &&
-      (buyerResetHash
-        ? await bcrypt.compare(password, buyerResetHash)
-        : password === 'buyer123' || password === 'demo123');
+      (cleanDigits(cleanPh) === '9876543210' || normEmail === 'ananya.buyer@artisanhub.in') &&
+      (password === 'buyer123' || password === 'demo123');
     const isDemoArtist =
-      demoArtistTarget &&
-      (artistResetHash
-        ? await bcrypt.compare(password, artistResetHash)
-        : password === 'artist123' || password === 'demo123');
+      (cleanDigits(cleanPh) === '9845011223' || normEmail === 'rohan.artist@artisanhub.in') &&
+      (password === 'artist123' || password === 'demo123');
 
     if (isDemoBuyer || isDemoArtist) {
       const demoRole = isDemoArtist ? 'artist' : 'buyer';
-      const demoId = demoRole === 'artist' ? 'usr-art-1' : 'usr-101';
-      const demoOverride = demoProfileOverrides.get(demoId);
       const demoUser = {
-        id: demoId,
-        name: demoOverride?.name || (demoRole === 'artist' ? 'Rohan Verma' : 'Ananya Sharma'),
+        id: demoRole === 'artist' ? 'usr-art-1' : 'usr-101',
+        name: demoRole === 'artist' ? 'Rohan Verma' : 'Ananya Sharma',
         role: demoRole,
         phone: demoRole === 'artist' ? '+91 98450 11223' : '+91 98765 43210',
         email: demoRole === 'artist' ? 'rohan.artist@artisanhub.in' : 'ananya.buyer@artisanhub.in',
         location: demoRole === 'artist' ? 'Indiranagar, Bengaluru' : 'Koramangala, Bengaluru',
-        bio:
-          demoOverride?.bio ??
-          (demoRole === 'artist'
-            ? 'Master oil painter and heritage clay sculptor in Bengaluru with 12+ years of artisanal craft experience.'
-            : 'Passionate local art collector focusing on contemporary Indian acrylics and traditional handmade pottery.'),
         isVerified: true
       };
-      const token = signSessionToken(demoUser);
-      setAuthCookie(res, req, token);
+      const token = jwt.sign({ id: demoUser.id, role: demoUser.role }, JWT_SECRET, { expiresIn: '7d' });
       return res.json({ token, user: demoUser });
     }
 
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({
-          message: 'MongoDB Atlas is temporarily unavailable. Please retry in a moment.'
-        });
-      }
       const user = memStore.users.find(
         (u) =>
           (!role || u.role === role) &&
@@ -1487,8 +488,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         return res.status(401).json({ message: 'Incorrect password. Please verify and try again.' });
       }
 
-      const token = signSessionToken(user);
-      setAuthCookie(res, req, token);
+      const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
       return res.json({
         token,
         user: {
@@ -1536,8 +536,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       return res.status(401).json({ message: 'Incorrect password. Please verify and try again.' });
     }
 
-    const token = signSessionToken({ id: user._id.toString(), name: user.name, role: user.role });
-    setAuthCookie(res, req, token);
+    const token = jwt.sign({ id: user._id, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
     return res.json({
       token,
       user: {
@@ -1557,172 +556,12 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/auth/me', async (req: Request, res: Response) => {
-  const authUser = await getAuthenticatedUser(req);
-  if (!authUser) {
-    return res.status(401).json({ message: 'Not authenticated' });
-  }
-  return res.json({ user: authUser });
-});
-
-app.post('/api/auth/logout', (req: Request, res: Response) => {
-  clearAuthCookie(res, req);
-  return res.json({ ok: true });
-});
-
-app.patch('/api/auth/profile', async (req: Request, res: Response) => {
-  try {
-    const authUser = await getAuthenticatedUser(req);
-    if (!authUser) {
-      return res.status(401).json({ message: 'Please sign in to update your profile.' });
-    }
-
-    const nextName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const hasBio = typeof req.body?.bio === 'string';
-    const nextBio = hasBio ? req.body.bio.trim() : undefined;
-    const hasLocation = typeof req.body?.location === 'string' && req.body.location.trim().length > 0;
-    const nextLocation = hasLocation ? req.body.location.trim() : undefined;
-
-    if (req.body?.name !== undefined && !nextName) {
-      return res.status(400).json({ message: 'Display name cannot be empty.' });
-    }
-
-    const updatedName = nextName || authUser.name;
-    const geoRes = nextLocation ? await geocodeRoughLocation(nextLocation) : null;
-
-    if (authUser.id === 'usr-101' || authUser.id === 'usr-art-1') {
-      const prev = demoProfileOverrides.get(authUser.id) || {};
-      demoProfileOverrides.set(authUser.id, {
-        name: updatedName,
-        bio: hasBio ? nextBio : prev.bio,
-        location: nextLocation || prev.location,
-        roughLat: geoRes?.ok ? geoRes.roughLat : prev.roughLat,
-        roughLng: geoRes?.ok ? geoRes.roughLng : prev.roughLng
-      });
-    } else {
-      const ready = await ensureMongoReady();
-      if (!ready) {
-        const memUser = memStore.users.find((u) => String(u.id) === authUser.id);
-        if (memUser) {
-          memUser.name = updatedName;
-          if (hasBio && nextBio !== undefined) memUser.bio = nextBio;
-          if (nextLocation) {
-            memUser.location = nextLocation;
-            if (geoRes?.ok) {
-              memUser.roughLat = geoRes.roughLat;
-              memUser.roughLng = geoRes.roughLng;
-              memUser.roughLocationLabel = geoRes.roughLocationLabel;
-              memUser.roughGeoUpdatedAt = geoRes.roughGeoUpdatedAt.toISOString();
-            }
-          }
-        }
-      } else if (mongoose.Types.ObjectId.isValid(authUser.id)) {
-        const updateFields: Record<string, any> = { name: updatedName };
-        if (hasBio && nextBio !== undefined) updateFields.bio = nextBio;
-        if (nextLocation) {
-          updateFields.location = nextLocation;
-          if (geoRes?.ok) {
-            updateFields.roughLat = geoRes.roughLat;
-            updateFields.roughLng = geoRes.roughLng;
-            updateFields.roughLocationLabel = geoRes.roughLocationLabel;
-            updateFields.roughGeoUpdatedAt = geoRes.roughGeoUpdatedAt;
-          }
-        }
-        await User.findByIdAndUpdate(authUser.id, updateFields);
-      }
-    }
-
-    const refreshedToken = signSessionToken({ id: authUser.id, name: updatedName, role: authUser.role });
-    setAuthCookie(res, req, refreshedToken);
-    return res.json({
-      token: refreshedToken,
-      user: {
-        id: authUser.id,
-        name: updatedName,
-        role: authUser.role,
-        bio: nextBio,
-        ...(nextLocation ? { location: nextLocation } : {}),
-        ...(geoRes?.ok
-          ? {
-              roughLat: geoRes.roughLat,
-              roughLng: geoRes.roughLng,
-              roughLocationLabel: geoRes.roughLocationLabel
-            }
-          : {})
-      }
-    });
-  } catch (err: any) {
-    return res.status(500).json({ message: err.message || 'Failed to update profile' });
-  }
-});
-
-// ==================== OPENSTREETMAP NOMINATIM GEOCODING ROUTE ====================
-
-app.post('/api/geocode', async (req: Request, res: Response) => {
-  try {
-    const rawLocation = typeof req.body?.location === 'string' ? req.body.location.trim() : '';
-    if (!rawLocation || rawLocation.length < 2) {
-      return res.status(400).json({ message: 'Please enter a valid neighborhood or city name.' });
-    }
-
-    const result = await geocodeRoughLocation(rawLocation);
-    if (!result.ok) {
-      if (result.rateLimited) {
-        return res.status(429).json({ message: result.message });
-      }
-      return res.status(404).json({ message: result.message });
-    }
-
-    return res.json({
-      lat: result.lat,
-      lng: result.lng,
-      roughLat: result.roughLat,
-      roughLng: result.roughLng,
-      label: result.roughLocationLabel,
-      roughLocationLabel: result.roughLocationLabel
-    });
-  } catch (err: any) {
-    return res.status(500).json({ message: err?.message || 'Failed to resolve neighborhood location.' });
-  }
-});
-
 // ==================== ARTWORKS ROUTES ====================
 
 app.get('/api/artworks', async (_req: Request, res: Response) => {
   try {
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({
-          message: 'MongoDB Atlas is temporarily unavailable. Please try again.'
-        });
-      }
-
-      const uniqueMissing = Array.from(
-        new Set(
-          memStore.artworks
-            .filter((art) => !isRoughGeoFresh(art) && art.location)
-            .map((art) => String(art.location).trim())
-            .filter(Boolean)
-        )
-      ).slice(0, 6);
-
-      if (uniqueMissing.length > 0) {
-        const geoMap = new Map<string, Awaited<ReturnType<typeof geocodeRoughLocation>>>();
-        for (const loc of uniqueMissing) {
-          geoMap.set(loc, await geocodeRoughLocation(loc));
-        }
-        for (const art of memStore.artworks) {
-          const geo = geoMap.get(String(art.location || '').trim());
-          if (geo?.ok) {
-            art.roughLat = geo.roughLat;
-            art.roughLng = geo.roughLng;
-            art.roughLocationLabel = geo.roughLocationLabel;
-            art.roughGeoUpdatedAt = geo.roughGeoUpdatedAt.toISOString();
-          }
-        }
-      }
-
       return res.json(memStore.artworks);
     }
 
@@ -1730,45 +569,6 @@ app.get('/api/artworks', async (_req: Request, res: Response) => {
     if (artworks.length === 0) {
       await Artwork.insertMany(SEED_ARTWORKS);
       artworks = await Artwork.find().sort({ createdAt: -1 });
-    }
-
-    const missingGeoArtworks = artworks.filter((art) => !isRoughGeoFresh(art) && art.location);
-    if (missingGeoArtworks.length > 0) {
-      const uniqueLocations = Array.from(
-        new Set(missingGeoArtworks.map((art) => String(art.location).trim()).filter(Boolean))
-      ).slice(0, 6);
-
-      const geoByLocation = new Map<string, Awaited<ReturnType<typeof geocodeRoughLocation>>>();
-      for (const loc of uniqueLocations) {
-        geoByLocation.set(loc, await geocodeRoughLocation(loc));
-      }
-
-      const dbUpdates: Promise<any>[] = [];
-      for (const art of missingGeoArtworks) {
-        const geo = geoByLocation.get(String(art.location || '').trim());
-        if (geo?.ok) {
-          art.roughLat = geo.roughLat;
-          art.roughLng = geo.roughLng;
-          art.roughLocationLabel = geo.roughLocationLabel;
-          art.roughGeoUpdatedAt = geo.roughGeoUpdatedAt;
-          dbUpdates.push(
-            Artwork.updateOne(
-              { _id: art._id },
-              {
-                $set: {
-                  roughLat: geo.roughLat,
-                  roughLng: geo.roughLng,
-                  roughLocationLabel: geo.roughLocationLabel,
-                  roughGeoUpdatedAt: geo.roughGeoUpdatedAt
-                }
-              }
-            ).catch(() => {})
-          );
-        }
-      }
-      if (dbUpdates.length > 0) {
-        await Promise.all(dbUpdates);
-      }
     }
 
     const mapped = artworks.map(art => ({
@@ -1781,25 +581,16 @@ app.get('/api/artworks', async (_req: Request, res: Response) => {
       medium: art.medium || 'Canvas & Mixed Medium',
       dimensions: art.dimensions || 'Custom Size',
       description: art.description,
-      imageUrl: normalizeArtworkImageUrl(art.imageUrl),
+      imageUrl: art.imageUrl,
       location: art.location,
-      roughLat: typeof art.roughLat === 'number' ? art.roughLat : null,
-      roughLng: typeof art.roughLng === 'number' ? art.roughLng : null,
-      roughLocationLabel: art.roughLocationLabel || '',
       likes: art.likes || 0,
       featured: art.featured || false,
       createdAt: art.createdAt
     }));
     return res.json(mapped);
   } catch (err: any) {
-    if (MONGO_URI) {
-      console.error('Fetch artworks MongoDB error:', err?.message || err);
-      return res.status(503).json({
-        message: 'Failed to load artworks from MongoDB Atlas. Please retry.'
-      });
-    }
-    console.warn('Fetch artworks fallback to in-memory:', err?.message || err);
-    return res.json(memStore.artworks);
+    console.error('Fetch artworks error:', err);
+    return res.status(500).json({ message: 'Failed to retrieve artworks from database' });
   }
 });
 
@@ -1807,12 +598,9 @@ app.post('/api/artworks', async (req: Request, res: Response) => {
   try {
     const { title, artist, category, price, medium, dimensions, description, imageUrl, location } = req.body;
 
-    if (!title || !price || !category || Number(price) <= 0) {
-      return res.status(400).json({ message: 'Valid title, category, and positive price are required' });
+    if (!title || !price || !category) {
+      return res.status(400).json({ message: 'Title, category, and price are required' });
     }
-
-    const cleanLocation = location ? String(location).trim() : 'Bengaluru Local';
-    const geoRes = await geocodeRoughLocation(cleanLocation);
 
     const artworkPayload = {
       title: title.trim(),
@@ -1822,29 +610,22 @@ app.post('/api/artworks', async (req: Request, res: Response) => {
       medium: medium ? medium.trim() : 'Canvas & Acrylic',
       dimensions: dimensions ? dimensions.trim() : 'Standard',
       description: description ? description.trim() : '',
-      imageUrl: normalizeArtworkImageUrl(imageUrl),
-      location: cleanLocation,
-      roughLat: geoRes.ok ? geoRes.roughLat : null,
-      roughLng: geoRes.ok ? geoRes.roughLng : null,
-      roughLocationLabel: geoRes.ok ? geoRes.roughLocationLabel : '',
-      roughGeoUpdatedAt: geoRes.ok ? geoRes.roughGeoUpdatedAt : null,
+      imageUrl:
+        imageUrl && imageUrl.trim().length > 5
+          ? imageUrl.trim()
+          : 'https://images.unsplash.com/photo-1579783902614-a3fb3927b675?auto=format&fit=crop&w=800&q=80',
+      location: location ? location.trim() : 'Bengaluru Local',
       likes: 1,
       featured: false
     };
 
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({
-          message: 'MongoDB Atlas is temporarily unavailable. Your artwork was not saved—please try publishing again.'
-        });
-      }
       const id = `art-${Date.now()}`;
       const newArt = {
         id,
         _id: id,
         ...artworkPayload,
-        roughGeoUpdatedAt: artworkPayload.roughGeoUpdatedAt ? artworkPayload.roughGeoUpdatedAt.toISOString() : null,
         createdAt: new Date().toISOString()
       };
       memStore.artworks.unshift(newArt);
@@ -1869,17 +650,10 @@ app.patch('/api/artworks/:id/like', async (req: Request, res: Response) => {
     const delta = req.body?.liked ? 1 : -1;
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
-      }
       const art = memStore.artworks.find((a) => a.id === req.params.id || a._id === req.params.id);
       if (!art) return res.status(404).json({ message: 'Artwork not found' });
       art.likes = Math.max(0, (art.likes || 0) + delta);
       return res.json({ id: art.id, likes: art.likes });
-    }
-
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ message: 'Invalid artwork ID' });
     }
 
     const updated = await Artwork.findByIdAndUpdate(
@@ -1900,9 +674,6 @@ app.get('/api/custom-requests', async (_req: Request, res: Response) => {
   try {
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
-      }
       return res.json(memStore.requests);
     }
 
@@ -1915,7 +686,6 @@ app.get('/api/custom-requests', async (_req: Request, res: Response) => {
     const mapped = requests.map(r => ({
       id: r._id.toString(),
       _id: r._id.toString(),
-      buyerId: r.buyerId || '',
       buyerName: r.buyerName,
       title: r.title,
       category: r.category,
@@ -1930,62 +700,21 @@ app.get('/api/custom-requests', async (_req: Request, res: Response) => {
     }));
     return res.json(mapped);
   } catch (err: any) {
-    if (MONGO_URI) {
-      console.error('Fetch custom requests MongoDB error:', err?.message || err);
-      return res.status(503).json({ message: 'Failed to load custom requests from MongoDB Atlas.' });
-    }
-    console.warn('Fetch custom requests fallback to in-memory:', err?.message || err);
-    return res.json(memStore.requests);
+    console.error('Fetch custom requests error:', err);
+    return res.status(500).json({ message: 'Failed to retrieve custom requests' });
   }
 });
 
 app.post('/api/custom-requests', async (req: Request, res: Response) => {
   try {
-    const authUser = await getAuthenticatedUser(req);
-    if (!authUser) {
-      return res.status(401).json({ message: 'Please sign in to post a custom demand.' });
-    }
-
-    const {
-      buyerName,
-      title,
-      category,
-      budgetMin,
-      budgetMax,
-      deadline,
-      description,
-      location
-    } = req.body || {};
-
-    const cleanTitle = String(title || '').trim();
-    const minBudget = Number(budgetMin);
-    const maxBudget = Number(budgetMax);
-
-    if (!cleanTitle || !Number.isFinite(minBudget) || minBudget <= 0 || !Number.isFinite(maxBudget) || maxBudget < minBudget) {
-      return res.status(400).json({
-        message: 'Valid requirement title and positive min/max budget are required'
-      });
-    }
-
     const payload = {
-      buyerId: String(authUser.id),
-      buyerName: authUser.name || String(buyerName || 'Art Patron').trim(),
-      title: cleanTitle,
-      category: String(category || 'Modern Art').trim(),
-      budgetMin: minBudget,
-      budgetMax: maxBudget,
-      deadline: deadline ? String(deadline).trim() : '',
-      description: description ? String(description).trim() : '',
-      location: String(location || 'Bengaluru Local').trim(),
+      ...req.body,
       status: 'open',
       bids: []
     };
 
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
-      }
       const id = `req-${Date.now()}`;
       const created = {
         id,
@@ -2011,74 +740,31 @@ app.post('/api/custom-requests', async (req: Request, res: Response) => {
 
 app.post('/api/bids', async (req: Request, res: Response) => {
   try {
-    const authUser = await getAuthenticatedUser(req);
-    if (!authUser) {
-      return res.status(401).json({ message: 'Please sign in to submit a price proposal.' });
-    }
-
     const { requestId, artistName, amount, daysEst, proposal } = req.body;
-    if (typeof requestId !== 'string' || !requestId.trim()) {
-      return res.status(400).json({ message: 'Valid request ID is required' });
-    }
-    if (!Number(amount) || Number(amount) <= 0 || !Number(daysEst) || Number(daysEst) <= 0) {
-      return res.status(400).json({ message: 'Valid bid amount and estimated days are required' });
-    }
     const bidObj = {
       id: `bid-${Date.now()}`,
-      artistId: String(authUser.id),
-      artistName: authUser.name || (typeof artistName === 'string' && artistName.trim()) || 'Local Artisan',
+      artistName: artistName || 'Local Artisan',
       amount: Number(amount),
       daysEst: Number(daysEst),
-      proposal: typeof proposal === 'string' ? proposal.trim() : '',
+      proposal: proposal || '',
       status: 'Pending',
       timestamp: 'Just now'
     };
 
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
-      }
       const target = memStore.requests.find((r) => r.id === requestId || r._id === requestId);
-      if (!target) return res.status(404).json({ message: 'Custom request not found' });
-      if (target.status !== 'open') {
-        return res.status(409).json({ message: 'Bidding is closed because a proposal has already been accepted.' });
+      if (target) {
+        target.bids = [bidObj, ...(target.bids || [])];
       }
-      const isOwnDemand =
-        (target.buyerId && String(target.buyerId).trim() === String(authUser.id).trim()) ||
-        (!target.buyerId && target.buyerName && authUser.name && target.buyerName.trim().toLowerCase() === authUser.name.trim().toLowerCase());
-      if (isOwnDemand) {
-        return res.status(403).json({ message: 'You cannot place a bid on your own custom demand.' });
-      }
-      target.bids = [bidObj, ...(target.bids || [])];
       return res.status(201).json(bidObj);
     }
 
-    if (!requestId || !mongoose.Types.ObjectId.isValid(requestId)) {
-      return res.status(400).json({ message: 'Valid request ID is required' });
+    if (requestId && mongoose.Types.ObjectId.isValid(requestId)) {
+      await CustomRequest.findByIdAndUpdate(requestId, {
+        $push: { bids: bidObj }
+      });
     }
-
-    const existingReq = await CustomRequest.findById(requestId);
-    if (!existingReq) return res.status(404).json({ message: 'Custom request not found' });
-    if (existingReq.status !== 'open') {
-      return res.status(409).json({ message: 'Bidding is closed because a proposal has already been accepted.' });
-    }
-    const isOwnDemand =
-      (existingReq.buyerId && String(existingReq.buyerId).trim() === String(authUser.id).trim()) ||
-      (!existingReq.buyerId &&
-        existingReq.buyerName &&
-        authUser.name &&
-        existingReq.buyerName.trim().toLowerCase() === authUser.name.trim().toLowerCase());
-    if (isOwnDemand) {
-      return res.status(403).json({ message: 'You cannot place a bid on your own custom demand.' });
-    }
-
-    const updatedReq = await CustomRequest.findByIdAndUpdate(
-      requestId,
-      { $push: { bids: bidObj } },
-      { new: true }
-    );
-    if (!updatedReq) return res.status(404).json({ message: 'Custom request not found' });
     return res.status(201).json(bidObj);
   } catch (err: any) {
     return res.status(400).json({ message: err.message });
@@ -2087,49 +773,15 @@ app.post('/api/bids', async (req: Request, res: Response) => {
 
 app.patch('/api/custom-requests/:reqId/bids/:bidId/accept', async (req: Request, res: Response) => {
   try {
-    const authUser = await getAuthenticatedUser(req);
-    if (!authUser) {
-      return res.status(401).json({ message: 'Please sign in to accept a proposal.' });
-    }
-
     const { reqId, bidId } = req.params;
-    const isPosterOfDemand = (customReq: { buyerId?: string; buyerName?: string }) => {
-      if (customReq.buyerId && String(customReq.buyerId).trim()) {
-        return String(customReq.buyerId).trim() === String(authUser.id).trim();
-      }
-      return (
-        Boolean(customReq.buyerName && authUser.name) &&
-        customReq.buyerName!.trim().toLowerCase() === authUser.name.trim().toLowerCase()
-      );
-    };
-
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
-      }
       const customReq = memStore.requests.find((r) => r.id === reqId || r._id === reqId);
       if (!customReq) return res.status(404).json({ message: 'Request not found' });
-
-      if (!isPosterOfDemand(customReq)) {
-        return res.status(403).json({
-          message: `Only ${customReq.buyerName || 'the user who posted this demand'} can accept price proposals for it.`
-        });
-      }
-
-      if (customReq.status !== 'open') {
-        return res.status(409).json({ message: 'A proposal has already been accepted for this demand.' });
-      }
-
-      const targetBid = (customReq.bids || []).find((b: any) => String(b.id) === String(bidId));
-      if (!targetBid) {
-        return res.status(404).json({ message: 'Proposal not found' });
-      }
-
       customReq.status = 'in-progress';
       customReq.bids = (customReq.bids || []).map((b: any) => ({
         ...b,
-        status: String(b.id) === String(bidId) ? 'Accepted' : b.status === 'Accepted' ? 'Accepted' : 'Pending'
+        status: b.id === bidId ? 'Accepted' : b.status === 'Accepted' ? 'Accepted' : 'Pending'
       }));
       return res.json({ status: customReq.status, bids: customReq.bids });
     }
@@ -2141,25 +793,10 @@ app.patch('/api/custom-requests/:reqId/bids/:bidId/accept', async (req: Request,
     const customReq = await CustomRequest.findById(reqId);
     if (!customReq) return res.status(404).json({ message: 'Request not found' });
 
-    if (!isPosterOfDemand(customReq)) {
-      return res.status(403).json({
-        message: `Only ${customReq.buyerName || 'the user who posted this demand'} can accept price proposals for it.`
-      });
-    }
-
-    if (customReq.status !== 'open') {
-      return res.status(409).json({ message: 'A proposal has already been accepted for this demand.' });
-    }
-
-    const targetBid = (customReq.bids || []).find((b: any) => String(b.id) === String(bidId));
-    if (!targetBid) {
-      return res.status(404).json({ message: 'Proposal not found' });
-    }
-
     customReq.status = 'in-progress';
     customReq.bids = (customReq.bids || []).map((b: any) => ({
       ...(b.toObject?.() || b),
-      status: String(b.id) === String(bidId) ? 'Accepted' : b.status === 'Accepted' ? 'Accepted' : 'Pending'
+      status: b.id === bidId ? 'Accepted' : b.status === 'Accepted' ? 'Accepted' : 'Pending'
     }));
     await customReq.save();
 
@@ -2169,99 +806,12 @@ app.patch('/api/custom-requests/:reqId/bids/:bidId/accept', async (req: Request,
   }
 });
 
-app.delete('/api/custom-requests/:reqId/bids/:bidId', async (req: Request, res: Response) => {
-  try {
-    const authUser = await getAuthenticatedUser(req);
-    if (!authUser) {
-      return res.status(401).json({ message: 'Please sign in to delete a bid.' });
-    }
-
-    const { reqId, bidId } = req.params;
-    const isPosterOfBid = (bid: { artistId?: string; artistName?: string }) => {
-      if (bid.artistId && String(bid.artistId).trim()) {
-        return String(bid.artistId).trim() === String(authUser.id).trim();
-      }
-      return (
-        Boolean(bid.artistName && authUser.name) &&
-        bid.artistName!.trim().toLowerCase() === authUser.name.trim().toLowerCase()
-      );
-    };
-
-    const ready = await ensureMongoReady();
-    if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
-      }
-      const customReq = memStore.requests.find((r) => r.id === reqId || r._id === reqId);
-      if (!customReq) return res.status(404).json({ message: 'Request not found' });
-
-      const targetBid = (customReq.bids || []).find(
-        (b: any) => String(b.id || b._id || '') === String(bidId)
-      );
-      if (!targetBid) return res.status(404).json({ message: 'Proposal not found' });
-
-      if (!isPosterOfBid(targetBid)) {
-        return res.status(403).json({
-          message: 'Only the artist who submitted this proposal can delete it.'
-        });
-      }
-
-      if (customReq.status !== 'open' || targetBid.status === 'Accepted') {
-        return res.status(409).json({
-          message: 'Cannot delete a bid after a proposal has been accepted.'
-        });
-      }
-
-      customReq.bids = (customReq.bids || []).filter(
-        (b: any) => String(b.id || b._id || '') !== String(bidId)
-      );
-      return res.json({ ok: true, bids: customReq.bids });
-    }
-
-    if (!mongoose.Types.ObjectId.isValid(reqId)) {
-      return res.status(400).json({ message: 'Invalid request ID' });
-    }
-
-    const customReq = await CustomRequest.findById(reqId);
-    if (!customReq) return res.status(404).json({ message: 'Request not found' });
-
-    const targetBid = (customReq.bids || []).find(
-      (b: any) => String(b.id || b._id || '') === String(bidId)
-    );
-    if (!targetBid) return res.status(404).json({ message: 'Proposal not found' });
-
-    if (!isPosterOfBid(targetBid)) {
-      return res.status(403).json({
-        message: 'Only the artist who submitted this proposal can delete it.'
-      });
-    }
-
-    if (customReq.status !== 'open' || targetBid.status === 'Accepted') {
-      return res.status(409).json({
-        message: 'Cannot delete a bid after a proposal has been accepted.'
-      });
-    }
-
-    customReq.bids = (customReq.bids || []).filter(
-      (b: any) => String(b.id || b._id || '') !== String(bidId)
-    );
-    await customReq.save();
-
-    return res.json({ ok: true, bids: customReq.bids });
-  } catch (err: any) {
-    return res.status(400).json({ message: err.message || 'Failed to delete bid.' });
-  }
-});
-
 // ==================== AUCTIONS ====================
 
 app.get('/api/auctions', async (_req: Request, res: Response) => {
   try {
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
-      }
       return res.json(memStore.auctions);
     }
 
@@ -2281,17 +831,13 @@ app.get('/api/auctions', async (_req: Request, res: Response) => {
         startingBid: a.startingBid,
         currentBid: a.currentBid,
         endTime: a.endTime,
-        imageUrl: normalizeArtworkImageUrl(a.imageUrl, DEFAULT_AUCTION_IMAGE),
+        imageUrl: a.imageUrl,
         bidsCount: a.bidsCount
       }))
     );
   } catch (err: any) {
-    if (MONGO_URI) {
-      console.error('Fetch auctions MongoDB error:', err?.message || err);
-      return res.status(503).json({ message: 'Failed to load auctions from MongoDB Atlas.' });
-    }
-    console.warn('Fetch auctions fallback to in-memory:', err?.message || err);
-    return res.json(memStore.auctions);
+    console.error('Fetch auctions error:', err);
+    return res.status(500).json({ message: 'Failed to retrieve auctions' });
   }
 });
 
@@ -2300,9 +846,6 @@ app.post('/api/auctions/:id/bid', async (req: Request, res: Response) => {
     const { amount } = req.body;
     const ready = await ensureMongoReady();
     if (!ready) {
-      if (MONGO_URI) {
-        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
-      }
       const auction = memStore.auctions.find((a) => a.id === req.params.id || a._id === req.params.id);
       if (!auction) return res.status(404).json({ message: 'Auction not found' });
       if (Number(amount) <= (auction.currentBid || 0)) {
@@ -2315,10 +858,6 @@ app.post('/api/auctions/:id/bid', async (req: Request, res: Response) => {
         currentBid: auction.currentBid,
         bidsCount: auction.bidsCount
       });
-    }
-
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ message: 'Invalid auction ID' });
     }
 
     const auction = await Auction.findById(req.params.id);

@@ -8,10 +8,6 @@ const userSchema = new mongoose.Schema({
   role: { type: String, enum: ['artist', 'buyer'], required: true },
   name: { type: String, required: true },
   location: { type: String, default: 'Bengaluru Local' },
-  roughLat: { type: Number, default: null },
-  roughLng: { type: Number, default: null },
-  roughLocationLabel: { type: String, default: '' },
-  roughGeoUpdatedAt: { type: Date, default: null },
   bio: { type: String, default: '' },
   isVerified: { type: Boolean, default: true }
 }, { timestamps: true });
@@ -28,10 +24,6 @@ const artworkSchema = new mongoose.Schema({
   description: { type: String, default: '' },
   imageUrl: { type: String, required: true },
   location: { type: String, required: true },
-  roughLat: { type: Number, default: null },
-  roughLng: { type: Number, default: null },
-  roughLocationLabel: { type: String, default: '' },
-  roughGeoUpdatedAt: { type: Date, default: null },
   likes: { type: Number, default: 0 },
   featured: { type: Boolean, default: false }
 }, { timestamps: true });
