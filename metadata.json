@@ -1,4 +1,7 @@
 {
   "name": "ArtisanHub",
-  "description": "Hyper-local marketplace connecting art lovers with neighborhood artists, custom art demands, and auctions."
+  "description": "Hyper-local marketplace connecting art lovers with neighborhood artists, custom art demands, and auctions.",
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
