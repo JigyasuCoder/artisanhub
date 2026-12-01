@@ -9,6 +9,10 @@ const userSchema = new mongoose.Schema(
     role: { type: String, enum: ['artist', 'buyer'], required: true },
     name: { type: String, required: true },
     location: { type: String, default: 'Bengaluru Local' },
+    roughLat: { type: Number, default: null },
+    roughLng: { type: Number, default: null },
+    roughLocationLabel: { type: String, default: '' },
+    roughGeoUpdatedAt: { type: Date, default: null },
     bio: { type: String, default: '' },
     isVerified: { type: Boolean, default: true }
   },
@@ -28,6 +32,10 @@ const artworkSchema = new mongoose.Schema(
     description: { type: String, default: '' },
     imageUrl: { type: String, required: true },
     location: { type: String, required: true },
+    roughLat: { type: Number, default: null },
+    roughLng: { type: Number, default: null },
+    roughLocationLabel: { type: String, default: '' },
+    roughGeoUpdatedAt: { type: Date, default: null },
     likes: { type: Number, default: 0 },
     featured: { type: Boolean, default: false }
   },
@@ -37,6 +45,7 @@ const artworkSchema = new mongoose.Schema(
 // Custom Demand Request Schema
 const customRequestSchema = new mongoose.Schema(
   {
+    buyerId: { type: String, default: '' },
     buyerName: { type: String, required: true },
     title: { type: String, required: true },
     category: { type: String, default: 'Modern Art' },
@@ -49,6 +58,7 @@ const customRequestSchema = new mongoose.Schema(
     bids: [
       {
         id: String,
+        artistId: { type: String, default: '' },
         artistName: String,
         amount: Number,
         daysEst: Number,
@@ -65,6 +75,7 @@ const customRequestSchema = new mongoose.Schema(
 const bidSchema = new mongoose.Schema(
   {
     requestId: { type: String, required: true },
+    artistId: { type: String, default: '' },
     artistName: String,
     amount: { type: Number, required: true },
     daysEst: Number,
