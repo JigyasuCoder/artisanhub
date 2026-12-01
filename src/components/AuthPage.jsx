@@ -19,6 +19,7 @@ export default function AuthPage({ onAuthSuccess, onCancel, currentRole = 'buyer
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [location, setLocation] = useState('Indiranagar, Bengaluru');
+  const [specialization, setSpecialization] = useState('Oil Painting & Palette Knife');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -577,6 +578,7 @@ export default function AuthPage({ onAuthSuccess, onCancel, currentRole = 'buyer
       role,
       name: name.trim() || (role === 'artist' ? 'Master Artisan' : 'Art Connoisseur'),
       location: location.trim() || 'Bengaluru Local',
+      specialization: role === 'artist' ? specialization.trim() || 'Fine Arts' : undefined,
       bio: role === 'artist' 
         ? 'Specializing in authentic handmade artworks and custom commissions.' 
         : 'Passionate collector of fine local and heritage art.',
@@ -693,6 +695,7 @@ export default function AuthPage({ onAuthSuccess, onCancel, currentRole = 'buyer
       phone: demoRole === 'artist' ? '+91 98450 11223' : '+91 98765 43210',
       email: demoRole === 'artist' ? 'rohan.artist@artisanhub.in' : 'ananya.buyer@artisanhub.in',
       location: demoRole === 'artist' ? 'Indiranagar, Bengaluru' : 'Koramangala, Bengaluru',
+      specialization: demoRole === 'artist' ? 'Oil Painting & Palette Knife' : 'Art Collector',
       isVerified: true,
       bio: demoRole === 'artist' 
         ? 'Master oil painter and heritage clay sculptor in Bengaluru with 12+ years of artisanal craft experience.'
@@ -1105,31 +1108,57 @@ export default function AuthPage({ onAuthSuccess, onCancel, currentRole = 'buyer
             )}
           </div>
 
-          {/* NAME & LOCATION (FOR REGISTRATION) */}
+          {/* NAME, LOCATION & ARTIST SPECIALIZATION (FOR REGISTRATION) */}
           {authMode === 'register' && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2">
-              <div>
-                <label className="text-xs text-slate-400 block mb-1">Full Name *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder={role === 'artist' ? 'e.g. Master Ananya Rao' : 'e.g. Vikramaditya Sen'}
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-200 focus:outline-none focus:border-amber-400"
-                />
+            <div className="space-y-3.5 pt-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="text-xs text-slate-400 block mb-1">Full Name *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder={role === 'artist' ? 'e.g. Master Ananya Rao' : 'e.g. Vikramaditya Sen'}
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-200 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-slate-400 block mb-1">Neighborhood Area *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. Indiranagar, Bengaluru"
+                    value={location}
+                    onChange={(e) => setLocation(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-200 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="text-xs text-slate-400 block mb-1">Neighborhood Area *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. Indiranagar, Bengaluru"
-                  value={location}
-                  onChange={(e) => setLocation(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-200 focus:outline-none focus:border-amber-400"
-                />
-              </div>
+
+              {role === 'artist' && (
+                <div>
+                  <label className="text-xs text-slate-400 block mb-1">Artistic Specialization *</label>
+                  <input
+                    type="text"
+                    required
+                    list="artisanhub-specializations"
+                    placeholder="e.g. Oil Painting & Palette Knife, Terracotta Sculpture..."
+                    value={specialization}
+                    onChange={(e) => setSpecialization(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-slate-200 focus:outline-none focus:border-amber-400"
+                  />
+                  <datalist id="artisanhub-specializations">
+                    <option value="Oil Painting & Palette Knife" />
+                    <option value="Terracotta & Heritage Sculpture" />
+                    <option value="Charcoal & Monochrome Sketching" />
+                    <option value="Digital Illustration & Giclée Prints" />
+                    <option value="Stoneware Ceramics & Ash Glaze" />
+                    <option value="Hand-Loomed Silk & Textile Art" />
+                    <option value="Fine Arts" />
+                  </datalist>
+                </div>
+              )}
             </div>
           )}
 

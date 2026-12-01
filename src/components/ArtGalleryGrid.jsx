@@ -10,6 +10,7 @@ export default function ArtGalleryGrid({
   onInquire,
   onAddToCart,
   onBuyNow,
+  onSelectArtist,
   onResetFilters,
   isArtist = false,
   hasLiveLocation = false,
@@ -186,7 +187,36 @@ export default function ArtGalleryGrid({
                       {art.title}
                     </h3>
                     <div className="flex flex-wrap items-center gap-2">
-                      <p className={`text-xs ${isArtist ? 'text-stone-500' : 'text-slate-400'}`}>By {art.artist}</p>
+                      {onSelectArtist ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectArtist(art);
+                          }}
+                          title={`View ${art.artist}'s portfolio & specialization`}
+                          className={`text-xs font-medium text-left transition-colors underline-offset-2 hover:underline ${
+                            isArtist
+                              ? 'text-stone-600 hover:text-emerald-700'
+                              : 'text-slate-300 hover:text-amber-400'
+                          }`}
+                        >
+                          By {art.artist}
+                        </button>
+                      ) : (
+                        <p className={`text-xs ${isArtist ? 'text-stone-500' : 'text-slate-400'}`}>By {art.artist}</p>
+                      )}
+                      {(art.artistSpecialization || art.specialization) && (
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold ${
+                            isArtist
+                              ? 'bg-stone-100 text-stone-700 border-stone-200'
+                              : 'bg-slate-800/80 text-slate-300 border-slate-700'
+                          }`}
+                        >
+                          {art.artistSpecialization || art.specialization}
+                        </span>
+                      )}
                       {hasDistance && (
                         <span
                           title="Approximate distance from your live location to the artist's rough neighborhood"

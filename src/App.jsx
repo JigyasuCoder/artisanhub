@@ -1,9 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   Shield, MapPin, Plus, Phone, User, Gavel, 
   CheckCircle2, Sparkles, Clock, Briefcase,
   Eye, Check, Calendar, LogOut, Database, RefreshCw,
-  ShoppingCart, Trash2, Minus, Zap, Pencil, X
+  ShoppingCart, Trash2, Minus, Zap, Pencil, X, Award
 } from 'lucide-react';
 import SearchFilterBar from './components/SearchFilterBar';
 import AuthPage from './components/AuthPage';
@@ -11,6 +11,7 @@ import ArtGalleryGrid from './components/ArtGalleryGrid';
 import NeighborhoodMapPanel from './components/NeighborhoodMapPanel';
 import CheckoutPage from './components/CheckoutPage';
 import PaymentSuccessPage from './components/PaymentSuccessPage';
+import ArtistPortfolioPage from './components/ArtistPortfolioPage';
 
 // Full-Stack API Endpoint (routes through unified Express server)
 const API_BASE_URL = "/api";
@@ -56,7 +57,9 @@ const INITIAL_ARTWORKS = [
   { 
     id: 'art-1', 
     title: 'Sunset over Western Ghats', 
-    artist: 'Rohan Verma', 
+    artist: 'Rohan Verma',
+    artistId: 'usr-art-1',
+    artistSpecialization: 'Oil Painting & Palette Knife',
     category: 'Oil Painting', 
     price: 12500, 
     medium: 'Canvas & Oil', 
@@ -70,7 +73,9 @@ const INITIAL_ARTWORKS = [
   { 
     id: 'art-2', 
     title: 'Terracotta Sculpted Mask', 
-    artist: 'Priya Nair', 
+    artist: 'Priya Nair',
+    artistId: 'usr-art-2',
+    artistSpecialization: 'Terracotta & Heritage Sculpture',
     category: 'Sculpture', 
     price: 4500, 
     medium: 'Natural Clay & Mineral Glaze', 
@@ -84,7 +89,9 @@ const INITIAL_ARTWORKS = [
   { 
     id: 'art-3', 
     title: 'Monochromes of Old Market', 
-    artist: 'Arjun Das', 
+    artist: 'Arjun Das',
+    artistId: 'usr-art-3',
+    artistSpecialization: 'Charcoal & Monochrome Sketching',
     category: 'Sketch', 
     price: 3200, 
     medium: 'Charcoal on Archival Paper', 
@@ -98,7 +105,9 @@ const INITIAL_ARTWORKS = [
   { 
     id: 'art-4', 
     title: 'Cyberpunk Bengaluru Skyline', 
-    artist: 'Kavya Rao', 
+    artist: 'Kavya Rao',
+    artistId: 'usr-art-4',
+    artistSpecialization: 'Digital Illustration & Giclée Prints',
     category: 'Digital Art', 
     price: 8500, 
     medium: 'Giclée Print Edition 1/10', 
@@ -112,7 +121,9 @@ const INITIAL_ARTWORKS = [
   { 
     id: 'art-5', 
     title: 'Handmade Glazed Ceramic Urn', 
-    artist: 'Suresh Hegde', 
+    artist: 'Suresh Hegde',
+    artistId: 'usr-art-5',
+    artistSpecialization: 'Stoneware Ceramics & Ash Glaze',
     category: 'Ceramics', 
     price: 6000, 
     medium: 'Stoneware Clay & Indigo Ash', 
@@ -126,7 +137,9 @@ const INITIAL_ARTWORKS = [
   { 
     id: 'art-6', 
     title: 'Brocade Lotus Tapestry', 
-    artist: 'Ananya Deshpande', 
+    artist: 'Ananya Deshpande',
+    artistId: 'usr-art-6',
+    artistSpecialization: 'Hand-Loomed Silk & Textile Art',
     category: 'Textile Art', 
     price: 11000, 
     medium: 'Hand-loomed Tussar Silk', 
@@ -245,13 +258,27 @@ export default function App() {
       email: 'ananya.buyer@artisanhub.in',
       isVerified: true,
       location: 'Koramangala, Bengaluru',
+      specialization: 'Fine Arts',
       bio: 'Passionate local art collector focusing on contemporary Indian acrylics and traditional handmade pottery.',
       joinedDate: 'March 2024'
     };
   });
 
   // Active Navigation Tab
-  const [activeTab, setActiveTab] = useState('marketplace'); // 'marketplace' | 'demands' | 'auctions' | 'profile' | 'future'
+  const [activeTab, setActiveTab] = useState(() => {
+    if (typeof window !== 'undefined' && /^\/artist\/([^/]+)/.test(window.location.pathname)) {
+      return 'artist-portfolio';
+    }
+    return 'marketplace';
+  }); // 'marketplace' | 'demands' | 'auctions' | 'profile' | 'future' | 'artist-portfolio'
+  const [artistPortfolio, setArtistPortfolio] = useState({ artist: null, artworks: [] });
+  const [isLoadingPortfolio, setIsLoadingPortfolio] = useState(() => {
+    if (typeof window !== 'undefined' && /^\/artist\/([^/]+)/.test(window.location.pathname)) {
+      return true;
+    }
+    return false;
+  });
+  const [portfolioError, setPortfolioError] = useState('');
   
   // App Data States with persistent cache
   const [products, setProducts] = useState(() => {
@@ -369,6 +396,10 @@ export default function App() {
   const [nameDraft, setNameDraft] = useState(() => currentUser?.name || '');
   const [isEditingBio, setIsEditingBio] = useState(false);
   const [bioDraft, setBioDraft] = useState(() => currentUser?.bio || '');
+  const [isEditingSpecialization, setIsEditingSpecialization] = useState(false);
+  const [specializationDraft, setSpecializationDraft] = useState(
+    () => currentUser?.specialization || 'Fine Arts'
+  );
 
   // Database Connection Info
   const [dbStatus, setDbStatus] = useState({ connected: false, mode: 'connecting', database: 'artisanhub', checked: false });
@@ -471,6 +502,93 @@ export default function App() {
       .catch(() => setDbStatus({ connected: false, mode: 'offline', database: 'offline', checked: true }));
   };
 
+  const productsRef = useRef(products);
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
+
+  const navigateToTab = useCallback((tabName) => {
+    setActiveTab(tabName);
+    setIsAuthViewOpen(false);
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/artist/')) {
+      window.history.pushState(null, '', '/');
+    }
+  }, []);
+
+  const handleOpenArtistPortfolio = useCallback(async (artOrArtist, options = {}) => {
+    const targetId = String(
+      artOrArtist?.artistId || artOrArtist?._id || artOrArtist?.id || artOrArtist?.artist || ''
+    ).trim();
+    const artistName = String(artOrArtist?.artist || artOrArtist?.name || '').trim();
+    if (!targetId && !artistName) return;
+
+    const routeSlug = targetId || artistName;
+    if (!options.skipPush && typeof window !== 'undefined') {
+      const nextPath = `/artist/${encodeURIComponent(routeSlug)}`;
+      if (window.location.pathname !== nextPath) {
+        window.history.pushState({ artistId: routeSlug }, '', nextPath);
+      }
+    }
+
+    setQuickViewProduct(null);
+    setIsAuthViewOpen(false);
+    setActiveTab('artist-portfolio');
+    setPortfolioError('');
+    setIsLoadingPortfolio(true);
+
+    const localMatches = productsRef.current.filter(
+      (p) =>
+        (targetId && p.artistId && String(p.artistId) === targetId) ||
+        (artistName && String(p.artist || '').trim().toLowerCase() === artistName.toLowerCase())
+    );
+
+    if (artistName || localMatches.length > 0) {
+      const refItem = localMatches[0] || artOrArtist;
+      setArtistPortfolio({
+        artist: {
+          id: routeSlug,
+          name: artistName || refItem?.artist || 'Local Artisan',
+          location: refItem?.location || 'Bengaluru Local',
+          specialization: refItem?.artistSpecialization || refItem?.specialization || 'Fine Arts',
+          bio: refItem?.bio || '',
+          profileImage: refItem?.profileImage || '',
+          isVerified: true
+        },
+        artworks: localMatches
+      });
+    } else {
+      setArtistPortfolio({ artist: null, artworks: [] });
+    }
+
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/artists/${encodeURIComponent(routeSlug)}`);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.artist) {
+        const normalizedArtworks = Array.isArray(data.artworks)
+          ? data.artworks.map((a) => ({ ...a, imageUrl: normalizeImageUrl(a.imageUrl) }))
+          : localMatches;
+        setArtistPortfolio({
+          artist: data.artist,
+          artworks: normalizedArtworks
+        });
+        setPortfolioError('');
+      } else if (localMatches.length === 0 && !artistName) {
+        setArtistPortfolio({ artist: null, artworks: [] });
+        setPortfolioError(data?.message || 'Artist not found or is not an artist account.');
+      }
+    } catch {
+      if (localMatches.length === 0 && !artistName) {
+        setPortfolioError('Unable to reach server to load artist portfolio.');
+      }
+    } finally {
+      setIsLoadingPortfolio(false);
+    }
+  }, []);
+
   // Fetch initial data and poll db-status until MongoDB Atlas or in-memory store is ready
   useEffect(() => {
     let isMounted = true;
@@ -526,7 +644,12 @@ export default function App() {
           const data = await res.json().catch(() => ({}));
           if (res.ok && data.user) {
             setCurrentUser((prev) => {
-              const merged = { ...prev, id: data.user.id, name: data.user.name || prev.name };
+              const merged = {
+                ...prev,
+                id: data.user.id,
+                name: data.user.name || prev.name,
+                specialization: data.user.specialization || prev.specialization
+              };
               try {
                 localStorage.setItem('artisanhub_current_user', JSON.stringify(merged));
               } catch {}
@@ -537,11 +660,52 @@ export default function App() {
         .catch(() => {});
     }
 
+    const match = window.location.pathname.match(/^\/artist\/([^/]+)/);
+    if (match && match[1]) {
+      const initialArtistId = decodeURIComponent(match[1]);
+      fetch(`${API_BASE_URL}/artists/${encodeURIComponent(initialArtistId)}`)
+        .then(async (res) => {
+          const data = await res.json().catch(() => ({}));
+          if (!isMounted) return;
+          if (res.ok && data?.artist) {
+            setArtistPortfolio({
+              artist: data.artist,
+              artworks: Array.isArray(data.artworks)
+                ? data.artworks.map((a) => ({ ...a, imageUrl: normalizeImageUrl(a.imageUrl) }))
+                : []
+            });
+            setPortfolioError('');
+          } else {
+            setArtistPortfolio({ artist: null, artworks: [] });
+            setPortfolioError(data?.message || 'Artist not found or is not an artist account.');
+          }
+          setIsLoadingPortfolio(false);
+        })
+        .catch(() => {
+          if (!isMounted) return;
+          setPortfolioError('Unable to reach server to load artist portfolio.');
+          setIsLoadingPortfolio(false);
+        });
+    }
+
+    const handlePopState = () => {
+      const m = window.location.pathname.match(/^\/artist\/([^/]+)/);
+      if (m && m[1]) {
+        const poppedId = decodeURIComponent(m[1]);
+        handleOpenArtistPortfolio({ artistId: poppedId }, { skipPush: true });
+      } else {
+        setActiveTab((cur) => (cur === 'artist-portfolio' ? 'marketplace' : cur));
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+
     return () => {
       isMounted = false;
       if (timerId) clearTimeout(timerId);
+      window.removeEventListener('popstate', handlePopState);
     };
-  }, []);
+  }, [handleOpenArtistPortfolio]);
 
   // Extract distinct artists & categories for filter bar
   const artistsList = Array.from(new Set(products.map(p => p.artist))).filter(Boolean);
@@ -749,8 +913,10 @@ export default function App() {
     setCurrentUser(userData);
     setNameDraft(userData?.name || '');
     setBioDraft(userData?.bio || '');
+    setSpecializationDraft(userData?.specialization || 'Fine Arts');
     setIsEditingName(false);
     setIsEditingBio(false);
+    setIsEditingSpecialization(false);
     setIsAuthenticated(true);
     setIsAuthViewOpen(false);
     try {
@@ -856,6 +1022,8 @@ export default function App() {
     const artPayload = {
       title: newArtForm.title.trim(),
       artist: (currentUser.name || 'Local Artisan').trim(),
+      artistId: currentUser.id,
+      artistSpecialization: currentUser.specialization || 'Fine Arts',
       category: newArtForm.category,
       price: Number(newArtForm.price),
       medium: newArtForm.medium ? newArtForm.medium.trim() : 'Canvas & Oil',
@@ -870,7 +1038,8 @@ export default function App() {
     try {
       const res = await fetch(`${API_BASE_URL}/artworks`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getAuthHeaders(),
         body: JSON.stringify(artPayload)
       });
 
@@ -1336,6 +1505,7 @@ export default function App() {
       setCurrentUser(nextUser);
       setNameDraft(nextUser.name || '');
       setBioDraft(nextUser.bio || '');
+      setSpecializationDraft(nextUser.specialization || 'Fine Arts');
       try {
         localStorage.setItem('artisanhub_current_user', JSON.stringify(nextUser));
       } catch {}
@@ -1346,6 +1516,7 @@ export default function App() {
       setCurrentUser(nextUser);
       setNameDraft(nextUser.name || '');
       setBioDraft(nextUser.bio || '');
+      setSpecializationDraft(nextUser.specialization || 'Fine Arts');
       try {
         localStorage.setItem('artisanhub_current_user', JSON.stringify(nextUser));
       } catch {}
@@ -1558,21 +1729,15 @@ export default function App() {
           {/* Zone 2: Navigation Links */}
           <nav className={`hidden lg:flex items-center gap-1 p-1 rounded-xl border text-xs font-semibold ${theme.navShell}`}>
             <button
-              onClick={() => {
-                setActiveTab('marketplace');
-                setIsAuthViewOpen(false);
-              }}
+              onClick={() => navigateToTab('marketplace')}
               className={`px-3 py-1.5 rounded-lg transition-all whitespace-nowrap ${
-                activeTab === 'marketplace' && !isAuthViewOpen ? theme.navActive : theme.navIdle
+                (activeTab === 'marketplace' || activeTab === 'artist-portfolio') && !isAuthViewOpen ? theme.navActive : theme.navIdle
               }`}
             >
               Art Gallery
             </button>
             <button
-              onClick={() => {
-                setActiveTab('demands');
-                setIsAuthViewOpen(false);
-              }}
+              onClick={() => navigateToTab('demands')}
               className={`px-3 py-1.5 rounded-lg transition-all whitespace-nowrap ${
                 activeTab === 'demands' && !isAuthViewOpen ? theme.navActive : theme.navIdle
               }`}
@@ -1580,10 +1745,7 @@ export default function App() {
               Custom Demands & Bids
             </button>
             <button
-              onClick={() => {
-                setActiveTab('auctions');
-                setIsAuthViewOpen(false);
-              }}
+              onClick={() => navigateToTab('auctions')}
               className={`px-3 py-1.5 rounded-lg transition-all whitespace-nowrap ${
                 activeTab === 'auctions' && !isAuthViewOpen ? theme.navActive : theme.navIdle
               }`}
@@ -1591,10 +1753,7 @@ export default function App() {
               Live Auctions
             </button>
             <button
-              onClick={() => {
-                setActiveTab('profile');
-                setIsAuthViewOpen(false);
-              }}
+              onClick={() => navigateToTab('profile')}
               className={`px-3 py-1.5 rounded-lg transition-all whitespace-nowrap ${
                 activeTab === 'profile' && !isAuthViewOpen ? theme.navActive : theme.navIdle
               }`}
@@ -1602,10 +1761,7 @@ export default function App() {
               {isArtist ? 'Studio Profile' : 'Collector Profile'}
             </button>
             <button
-              onClick={() => {
-                setActiveTab('future');
-                setIsAuthViewOpen(false);
-              }}
+              onClick={() => navigateToTab('future')}
               className={`px-3 py-1.5 rounded-lg transition-all whitespace-nowrap ${
                 activeTab === 'future' && !isAuthViewOpen ? theme.navActive : theme.navIdle
               }`}
@@ -1680,21 +1836,15 @@ export default function App() {
         {/* Mobile Navigation Sub-bar */}
         <div className={`flex lg:hidden gap-1.5 overflow-x-auto scrollbar-none pt-2.5 mt-2 border-t ${theme.mobileNavBorder}`}>
           <button
-            onClick={() => {
-              setActiveTab('marketplace');
-              setIsAuthViewOpen(false);
-            }}
+            onClick={() => navigateToTab('marketplace')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
-              activeTab === 'marketplace' && !isAuthViewOpen ? theme.navActive : theme.mobileNavIdle
+              (activeTab === 'marketplace' || activeTab === 'artist-portfolio') && !isAuthViewOpen ? theme.navActive : theme.mobileNavIdle
             }`}
           >
             Gallery
           </button>
           <button
-            onClick={() => {
-              setActiveTab('demands');
-              setIsAuthViewOpen(false);
-            }}
+            onClick={() => navigateToTab('demands')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
               activeTab === 'demands' && !isAuthViewOpen ? theme.navActive : theme.mobileNavIdle
             }`}
@@ -1702,10 +1852,7 @@ export default function App() {
             Demands & Bids
           </button>
           <button
-            onClick={() => {
-              setActiveTab('auctions');
-              setIsAuthViewOpen(false);
-            }}
+            onClick={() => navigateToTab('auctions')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
               activeTab === 'auctions' && !isAuthViewOpen ? theme.navActive : theme.mobileNavIdle
             }`}
@@ -1713,10 +1860,7 @@ export default function App() {
             Auctions
           </button>
           <button
-            onClick={() => {
-              setActiveTab('profile');
-              setIsAuthViewOpen(false);
-            }}
+            onClick={() => navigateToTab('profile')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
               activeTab === 'profile' && !isAuthViewOpen ? theme.navActive : theme.mobileNavIdle
             }`}
@@ -1858,7 +2002,17 @@ export default function App() {
                   {/* Bottom Image Info */}
                   <div className="absolute bottom-3 left-3 right-3 space-y-1">
                     <h3 className="text-base font-bold text-slate-100">{featuredArt.title}</h3>
-                    <p className="text-xs text-slate-300">By {featuredArt.artist} · {featuredArt.medium}</p>
+                    <p className="text-xs text-slate-300">
+                      By{' '}
+                      <button
+                        type="button"
+                        onClick={() => handleOpenArtistPortfolio(featuredArt)}
+                        className="font-semibold text-white hover:underline underline-offset-2"
+                      >
+                        {featuredArt.artist}
+                      </button>{' '}
+                      · {featuredArt.medium}
+                    </p>
                   </div>
                 </div>
 
@@ -1974,6 +2128,7 @@ export default function App() {
               cartItems={cartItems}
               onToggleLike={handleToggleLike}
               onQuickView={(art) => setQuickViewProduct(art)}
+              onSelectArtist={handleOpenArtistPortfolio}
               onInquire={(art) => showNotification(`Contact request initiated for artist ${art.artist}!`)}
               onAddToCart={handleAddToCart}
               onBuyNow={handleBuyNow}
@@ -2490,6 +2645,108 @@ export default function App() {
                   </p>
                 )}
               </div>
+
+              {isArtist && (
+                <div className={`space-y-2.5 pt-2 border-t ${theme.divider}`}>
+                  <div className="flex items-center justify-between pt-3">
+                    <label className={`text-xs font-semibold flex items-center gap-1.5 ${theme.mutedText}`}>
+                      <Award className={`w-3.5 h-3.5 ${theme.accentText}`} /> Artist Specialization
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleOpenArtistPortfolio({
+                            artistId: currentUser.id,
+                            artist: currentUser.name,
+                            artistSpecialization: currentUser.specialization || 'Fine Arts',
+                            location: currentUser.location,
+                            bio: currentUser.bio
+                          })
+                        }
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition ${theme.secondaryBtn}`}
+                      >
+                        <Eye className="w-3 h-3" /> View Public Portfolio
+                      </button>
+                      {!isEditingSpecialization && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSpecializationDraft(currentUser.specialization || 'Fine Arts');
+                            setIsEditingSpecialization(true);
+                          }}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition ${theme.secondaryBtn}`}
+                          title="Edit specialization"
+                        >
+                          <Pencil className="w-3 h-3" /> Edit
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {isEditingSpecialization ? (
+                    <div className="space-y-2.5">
+                      <input
+                        type="text"
+                        value={specializationDraft}
+                        onChange={(e) => setSpecializationDraft(e.target.value)}
+                        list="profile-specializations"
+                        autoFocus
+                        placeholder="e.g. Oil Painting & Palette Knife, Terracotta Sculpture..."
+                        className={`w-full border rounded-xl px-3.5 py-2.5 text-xs sm:text-sm focus:outline-none transition ${theme.input}`}
+                      />
+                      <datalist id="profile-specializations">
+                        <option value="Oil Painting & Palette Knife" />
+                        <option value="Terracotta & Heritage Sculpture" />
+                        <option value="Charcoal & Monochrome Sketching" />
+                        <option value="Digital Illustration & Giclée Prints" />
+                        <option value="Stoneware Ceramics & Ash Glaze" />
+                        <option value="Hand-Loomed Silk & Textile Art" />
+                        <option value="Fine Arts" />
+                      </datalist>
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSpecializationDraft(currentUser.specialization || 'Fine Arts');
+                            setIsEditingSpecialization(false);
+                          }}
+                          className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold border flex items-center gap-1 ${theme.secondaryBtn}`}
+                        >
+                          <X className="w-3.5 h-3.5" /> Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const trimmed = specializationDraft.trim();
+                            if (!trimmed) {
+                              showNotification('Specialization cannot be empty.');
+                              return;
+                            }
+                            const ok = await handleSaveProfileField(
+                              { specialization: trimmed },
+                              'Artist specialization updated!'
+                            );
+                            if (ok) setIsEditingSpecialization(false);
+                          }}
+                          className={`px-4 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 ${theme.accentBtn}`}
+                        >
+                          <Check className="w-3.5 h-3.5" /> Save Specialization
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className={`border rounded-2xl p-4 flex items-center justify-between ${theme.innerBox}`}>
+                      <span className={`text-xs sm:text-sm font-bold ${theme.heading}`}>
+                        {currentUser.specialization || 'Fine Arts'}
+                      </span>
+                      <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-lg border ${theme.accentTag}`}>
+                        Featured on Portfolio
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Collector Order History */}
@@ -2607,13 +2864,32 @@ export default function App() {
           </div>
         )}
 
+        {/* ================= PAGE: ARTIST PORTFOLIO ================= */}
+        {activeTab === 'artist-portfolio' && (
+          <ArtistPortfolioPage
+            artist={artistPortfolio.artist}
+            artworks={artistPortfolio.artworks}
+            isLoading={isLoadingPortfolio}
+            error={portfolioError}
+            onBack={() => navigateToTab('marketplace')}
+            likedArtworks={likedArtworks}
+            cartItems={cartItems}
+            onToggleLike={handleToggleLike}
+            onQuickView={(art) => setQuickViewProduct(art)}
+            onInquire={(target) => showNotification(`Contact request initiated for artist ${target.artist}!`)}
+            onAddToCart={handleAddToCart}
+            onBuyNow={handleBuyNow}
+            isArtist={isArtist}
+          />
+        )}
+
         {/* ================= PAGE: PAYMENT SUCCESSFUL ================= */}
         {activeTab === 'payment-success' && (
           <div className={isArtist ? 'bg-slate-950 text-slate-100 rounded-3xl p-4 sm:p-8 border border-stone-300 shadow-2xl' : ''}>
             <PaymentSuccessPage
               receipt={latestReceipt}
-              onBackToGallery={() => setActiveTab('marketplace')}
-              onViewProfile={() => setActiveTab('profile')}
+              onBackToGallery={() => navigateToTab('marketplace')}
+              onViewProfile={() => navigateToTab('profile')}
             />
           </div>
         )}
@@ -2675,7 +2951,23 @@ export default function App() {
               <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
                 <div>
                   <h3 className={`text-xl font-extrabold ${theme.heading}`}>{quickViewProduct.title}</h3>
-                  <p className={`text-xs ${theme.mutedText}`}>Created by <span className={`font-semibold ${theme.heading}`}>{quickViewProduct.artist}</span></p>
+                  <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                    <p className={`text-xs ${theme.mutedText}`}>
+                      Created by{' '}
+                      <button
+                        type="button"
+                        onClick={() => handleOpenArtistPortfolio(quickViewProduct)}
+                        className={`font-semibold underline-offset-2 hover:underline ${theme.heading} ${isArtist ? 'hover:text-emerald-700' : 'hover:text-amber-400'}`}
+                      >
+                        {quickViewProduct.artist}
+                      </button>
+                    </p>
+                    {(quickViewProduct.artistSpecialization || quickViewProduct.specialization) && (
+                      <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border ${theme.accentTag}`}>
+                        {quickViewProduct.artistSpecialization || quickViewProduct.specialization}
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className={`text-2xl font-black tabular-nums ${theme.accentText}`}>
                   {formatPrice(quickViewProduct.price)}

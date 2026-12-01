@@ -246,6 +246,7 @@ interface AuthUser {
   id: string;
   name: string;
   role: string;
+  specialization?: string;
 }
 
 function parseCookie(cookieHeader: string | undefined, name: string): string {
@@ -344,7 +345,10 @@ async function getAuthenticatedUser(req: Request): Promise<AuthUser | null> {
       return {
         id: uid,
         name: storedDemo?.name || decoded.name || (uid === 'usr-art-1' ? 'Rohan Verma' : 'Ananya Sharma'),
-        role: decoded.role || (uid === 'usr-art-1' ? 'artist' : 'buyer')
+        role: decoded.role || (uid === 'usr-art-1' ? 'artist' : 'buyer'),
+        specialization:
+          storedDemo?.specialization ||
+          (uid === 'usr-art-1' ? 'Oil Painting & Palette Knife' : undefined)
       };
     }
 
@@ -354,17 +358,19 @@ async function getAuthenticatedUser(req: Request): Promise<AuthUser | null> {
       return {
         id: uid,
         name: memUser?.name || decoded.name || '',
-        role: memUser?.role || decoded.role || 'buyer'
+        role: memUser?.role || decoded.role || 'buyer',
+        specialization: memUser?.specialization || 'Fine Arts'
       };
     }
 
     if (mongoose.Types.ObjectId.isValid(uid)) {
-      const dbUser = await User.findById(uid).select('name role');
+      const dbUser = await User.findById(uid).select('name role specialization');
       if (dbUser) {
         return {
           id: uid,
           name: dbUser.name || decoded.name || '',
-          role: dbUser.role || decoded.role || 'buyer'
+          role: dbUser.role || decoded.role || 'buyer',
+          specialization: dbUser.specialization || 'Fine Arts'
         };
       }
     }
@@ -415,10 +421,105 @@ function normalizeArtworkImageUrl(rawUrl?: string, fallback = DEFAULT_ARTWORK_IM
   return fallback;
 }
 
+const SEED_ARTISTS = [
+  {
+    id: 'usr-art-1',
+    name: 'Rohan Verma',
+    role: 'artist',
+    location: 'Indiranagar, Bengaluru',
+    specialization: 'Oil Painting & Palette Knife',
+    bio: 'Master oil painter and heritage clay sculptor in Bengaluru with 12+ years of artisanal craft experience.',
+    profileImage: '',
+    isVerified: true
+  },
+  {
+    id: 'usr-art-2',
+    name: 'Priya Nair',
+    role: 'artist',
+    location: 'Koramangala, Bengaluru',
+    specialization: 'Terracotta & Heritage Sculpture',
+    bio: 'Master heritage sculptor crafting eco-friendly terracotta works using kiln-fired riverbed clay.',
+    profileImage: '',
+    isVerified: true
+  },
+  {
+    id: 'usr-art-3',
+    name: 'Arjun Das',
+    role: 'artist',
+    location: 'Jayanagar, Bengaluru',
+    specialization: 'Charcoal & Monochrome Sketching',
+    bio: 'Urban sketcher documenting historic South Bengaluru markets with expressive charcoal and archival paper.',
+    profileImage: '',
+    isVerified: true
+  },
+  {
+    id: 'usr-art-4',
+    name: 'Kavya Rao',
+    role: 'artist',
+    location: 'Whitefield, Bengaluru',
+    specialization: 'Digital Illustration & Giclée Prints',
+    bio: 'Contemporary digital artist blending futuristic cityscapes with traditional Indian architectural roots.',
+    profileImage: '',
+    isVerified: true
+  },
+  {
+    id: 'usr-art-5',
+    name: 'Suresh Hegde',
+    role: 'artist',
+    location: 'HSR Layout, Bengaluru',
+    specialization: 'Stoneware Ceramics & Ash Glaze',
+    bio: 'Studio potter specializing in high-fired stoneware ceramics glazed with organic indigo and wood ash.',
+    profileImage: '',
+    isVerified: true
+  },
+  {
+    id: 'usr-art-6',
+    name: 'Ananya Deshpande',
+    role: 'artist',
+    location: 'Sadashivanagar, Bengaluru',
+    specialization: 'Hand-Loomed Silk & Textile Art',
+    bio: 'Textile artisan weaving botanical-dyed tussar silk tapestries rooted in Karnataka handloom traditions.',
+    profileImage: '',
+    isVerified: true
+  }
+];
+
+function findSeedArtist(identifier: string) {
+  const clean = String(identifier || '').trim();
+  if (!clean) return null;
+  return (
+    SEED_ARTISTS.find(
+      (a) => a.id === clean || a.name.toLowerCase() === clean.toLowerCase()
+    ) || null
+  );
+}
+
+function getArtistSpecializationByNameOrId(artistId?: string, artistName?: string): string {
+  const byId = artistId ? findSeedArtist(artistId) : null;
+  if (byId) {
+    const override = demoProfileOverrides.get(byId.id);
+    return override?.specialization || byId.specialization;
+  }
+  const byName = artistName ? findSeedArtist(artistName) : null;
+  if (byName) {
+    const override = demoProfileOverrides.get(byName.id);
+    return override?.specialization || byName.specialization;
+  }
+  const memMatch = memStore.users.find(
+    (u) =>
+      u.role === 'artist' &&
+      ((artistId && String(u.id) === String(artistId)) ||
+        (artistName && u.name.trim().toLowerCase() === artistName.trim().toLowerCase()))
+  );
+  return memMatch?.specialization || 'Fine Arts';
+}
+
 const SEED_ARTWORKS = [
   {
     title: 'Sunset over Western Ghats',
     artist: 'Rohan Verma',
+    artistId: 'usr-art-1',
+    artistSpecialization: 'Oil Painting & Palette Knife',
     category: 'Oil Painting',
     price: 12500,
     medium: 'Canvas & Oil',
@@ -433,6 +534,8 @@ const SEED_ARTWORKS = [
   {
     title: 'Terracotta Sculpted Mask',
     artist: 'Priya Nair',
+    artistId: 'usr-art-2',
+    artistSpecialization: 'Terracotta & Heritage Sculpture',
     category: 'Sculpture',
     price: 4500,
     medium: 'Natural Clay & Mineral Glaze',
@@ -447,6 +550,8 @@ const SEED_ARTWORKS = [
   {
     title: 'Monochromes of Old Market',
     artist: 'Arjun Das',
+    artistId: 'usr-art-3',
+    artistSpecialization: 'Charcoal & Monochrome Sketching',
     category: 'Sketch',
     price: 3200,
     medium: 'Charcoal on Archival Paper',
@@ -461,6 +566,8 @@ const SEED_ARTWORKS = [
   {
     title: 'Cyberpunk Bengaluru Skyline',
     artist: 'Kavya Rao',
+    artistId: 'usr-art-4',
+    artistSpecialization: 'Digital Illustration & Giclée Prints',
     category: 'Digital Art',
     price: 8500,
     medium: 'Giclée Print Edition 1/10',
@@ -475,6 +582,8 @@ const SEED_ARTWORKS = [
   {
     title: 'Handmade Glazed Ceramic Urn',
     artist: 'Suresh Hegde',
+    artistId: 'usr-art-5',
+    artistSpecialization: 'Stoneware Ceramics & Ash Glaze',
     category: 'Ceramics',
     price: 6000,
     medium: 'Stoneware Clay & Indigo Ash',
@@ -489,6 +598,8 @@ const SEED_ARTWORKS = [
   {
     title: 'Brocade Lotus Tapestry',
     artist: 'Ananya Deshpande',
+    artistId: 'usr-art-6',
+    artistSpecialization: 'Hand-Loomed Silk & Textile Art',
     category: 'Textile Art',
     price: 11000,
     medium: 'Hand-loomed Tussar Silk',
@@ -567,10 +678,15 @@ interface MemUser {
   roughLocationLabel: string;
   roughGeoUpdatedAt: string | null;
   bio: string;
+  specialization: string;
+  profileImage?: string;
   isVerified: boolean;
 }
 
-const demoProfileOverrides = new Map<string, { name?: string; bio?: string; location?: string; roughLat?: number | null; roughLng?: number | null }>();
+const demoProfileOverrides = new Map<
+  string,
+  { name?: string; bio?: string; specialization?: string; location?: string; roughLat?: number | null; roughLng?: number | null }
+>();
 const demoPasswordOverrides = new Map<string, string>();
 const consumedOtpTokens = new Map<string, number>();
 
@@ -1086,7 +1202,7 @@ app.post('/api/auth/verify-otp-token', async (req: Request, res: Response) => {
 
 app.post('/api/auth/register', async (req: Request, res: Response) => {
   try {
-    const { phone, email, password, role, name, location, bio, otpVerificationToken } = req.body;
+    const { phone, email, password, role, name, location, bio, specialization, otpVerificationToken } = req.body;
 
     if (typeof password !== 'string' || !password) {
       return res.status(400).json({ message: 'Password is required' });
@@ -1170,6 +1286,10 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       }
 
       const hashedPassword = await bcrypt.hash(password, 10);
+      const cleanSpec =
+        typeof specialization === 'string' && specialization.trim()
+          ? specialization.trim()
+          : 'Fine Arts';
       const newUser: MemUser = {
         id: `usr-${Date.now()}`,
         phone: cleanPh,
@@ -1183,6 +1303,8 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
         roughLocationLabel: roughFields.roughLocationLabel,
         roughGeoUpdatedAt: roughFields.roughGeoUpdatedAt ? roughFields.roughGeoUpdatedAt.toISOString() : null,
         bio: bio || '',
+        specialization: cleanSpec,
+        profileImage: '',
         isVerified: true
       };
       memStore.users.push(newUser);
@@ -1203,6 +1325,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
           roughLng: newUser.roughLng,
           roughLocationLabel: newUser.roughLocationLabel,
           bio: newUser.bio,
+          specialization: newUser.specialization,
           isVerified: newUser.isVerified
         }
       });
@@ -1233,6 +1356,10 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
+    const cleanSpec =
+      typeof specialization === 'string' && specialization.trim()
+        ? specialization.trim()
+        : 'Fine Arts';
     const user = await User.create({
       phone: cleanPh,
       email: normEmail,
@@ -1245,6 +1372,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       roughLocationLabel: roughFields.roughLocationLabel,
       roughGeoUpdatedAt: roughFields.roughGeoUpdatedAt,
       bio: bio || '',
+      specialization: cleanSpec,
       isVerified: true
     });
     consumeOtpToken(verifiedOtpJti);
@@ -1264,6 +1392,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
         roughLng: user.roughLng ?? null,
         roughLocationLabel: user.roughLocationLabel || '',
         bio: user.bio,
+        specialization: user.specialization || 'Fine Arts',
         isVerified: user.isVerified
       }
     });
@@ -1450,7 +1579,10 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         role: demoRole,
         phone: demoRole === 'artist' ? '+91 98450 11223' : '+91 98765 43210',
         email: demoRole === 'artist' ? 'rohan.artist@artisanhub.in' : 'ananya.buyer@artisanhub.in',
-        location: demoRole === 'artist' ? 'Indiranagar, Bengaluru' : 'Koramangala, Bengaluru',
+        location: demoOverride?.location || (demoRole === 'artist' ? 'Indiranagar, Bengaluru' : 'Koramangala, Bengaluru'),
+        specialization:
+          demoOverride?.specialization ||
+          (demoRole === 'artist' ? 'Oil Painting & Palette Knife' : 'Art Collector'),
         bio:
           demoOverride?.bio ??
           (demoRole === 'artist'
@@ -1499,6 +1631,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
           email: user.email,
           location: user.location,
           bio: user.bio,
+          specialization: user.specialization || 'Fine Arts',
           isVerified: user.isVerified
         }
       });
@@ -1548,6 +1681,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         email: user.email,
         location: user.location,
         bio: user.bio,
+        specialization: user.specialization || 'Fine Arts',
         isVerified: user.isVerified
       }
     });
@@ -1580,6 +1714,9 @@ app.patch('/api/auth/profile', async (req: Request, res: Response) => {
     const nextName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const hasBio = typeof req.body?.bio === 'string';
     const nextBio = hasBio ? req.body.bio.trim() : undefined;
+    const hasSpecialization =
+      typeof req.body?.specialization === 'string' && req.body.specialization.trim().length > 0;
+    const nextSpecialization = hasSpecialization ? req.body.specialization.trim() : undefined;
     const hasLocation = typeof req.body?.location === 'string' && req.body.location.trim().length > 0;
     const nextLocation = hasLocation ? req.body.location.trim() : undefined;
 
@@ -1595,6 +1732,7 @@ app.patch('/api/auth/profile', async (req: Request, res: Response) => {
       demoProfileOverrides.set(authUser.id, {
         name: updatedName,
         bio: hasBio ? nextBio : prev.bio,
+        specialization: hasSpecialization ? nextSpecialization : prev.specialization,
         location: nextLocation || prev.location,
         roughLat: geoRes?.ok ? geoRes.roughLat : prev.roughLat,
         roughLng: geoRes?.ok ? geoRes.roughLng : prev.roughLng
@@ -1606,6 +1744,7 @@ app.patch('/api/auth/profile', async (req: Request, res: Response) => {
         if (memUser) {
           memUser.name = updatedName;
           if (hasBio && nextBio !== undefined) memUser.bio = nextBio;
+          if (hasSpecialization && nextSpecialization) memUser.specialization = nextSpecialization;
           if (nextLocation) {
             memUser.location = nextLocation;
             if (geoRes?.ok) {
@@ -1619,6 +1758,7 @@ app.patch('/api/auth/profile', async (req: Request, res: Response) => {
       } else if (mongoose.Types.ObjectId.isValid(authUser.id)) {
         const updateFields: Record<string, any> = { name: updatedName };
         if (hasBio && nextBio !== undefined) updateFields.bio = nextBio;
+        if (hasSpecialization && nextSpecialization) updateFields.specialization = nextSpecialization;
         if (nextLocation) {
           updateFields.location = nextLocation;
           if (geoRes?.ok) {
@@ -1640,7 +1780,8 @@ app.patch('/api/auth/profile', async (req: Request, res: Response) => {
         id: authUser.id,
         name: updatedName,
         role: authUser.role,
-        bio: nextBio,
+        ...(hasBio ? { bio: nextBio } : {}),
+        ...(hasSpecialization ? { specialization: nextSpecialization } : {}),
         ...(nextLocation ? { location: nextLocation } : {}),
         ...(geoRes?.ok
           ? {
@@ -1723,7 +1864,16 @@ app.get('/api/artworks', async (_req: Request, res: Response) => {
         }
       }
 
-      return res.json(memStore.artworks);
+      const enrichedMemArtworks = memStore.artworks.map((art) => {
+        const seedArtist = findSeedArtist(art.artistId || art.artist);
+        return {
+          ...art,
+          artistId: art.artistId || seedArtist?.id || '',
+          artistSpecialization:
+            art.artistSpecialization || getArtistSpecializationByNameOrId(art.artistId, art.artist)
+        };
+      });
+      return res.json(enrichedMemArtworks);
     }
 
     let artworks = await Artwork.find().sort({ createdAt: -1 });
@@ -1771,25 +1921,46 @@ app.get('/api/artworks', async (_req: Request, res: Response) => {
       }
     }
 
-    const mapped = artworks.map(art => ({
-      id: art._id.toString(),
-      _id: art._id.toString(),
-      title: art.title,
-      artist: art.artist,
-      category: art.category,
-      price: art.price,
-      medium: art.medium || 'Canvas & Mixed Medium',
-      dimensions: art.dimensions || 'Custom Size',
-      description: art.description,
-      imageUrl: normalizeArtworkImageUrl(art.imageUrl),
-      location: art.location,
-      roughLat: typeof art.roughLat === 'number' ? art.roughLat : null,
-      roughLng: typeof art.roughLng === 'number' ? art.roughLng : null,
-      roughLocationLabel: art.roughLocationLabel || '',
-      likes: art.likes || 0,
-      featured: art.featured || false,
-      createdAt: art.createdAt
-    }));
+    const dbArtists = await User.find({ role: 'artist' }).select('name specialization');
+    const artistSpecById = new Map<string, string>();
+    const artistSpecByName = new Map<string, string>();
+    for (const a of dbArtists) {
+      artistSpecById.set(a._id.toString(), a.specialization || 'Fine Arts');
+      if (a.name) artistSpecByName.set(a.name.trim().toLowerCase(), a.specialization || 'Fine Arts');
+    }
+
+    const mapped = artworks.map(art => {
+      const seedArtist = findSeedArtist(art.artistId || art.artist);
+      const resolvedArtistId = art.artistId || seedArtist?.id || '';
+      const resolvedSpec =
+        art.artistSpecialization ||
+        (resolvedArtistId ? artistSpecById.get(resolvedArtistId) : undefined) ||
+        artistSpecByName.get(String(art.artist || '').trim().toLowerCase()) ||
+        seedArtist?.specialization ||
+        'Fine Arts';
+
+      return {
+        id: art._id.toString(),
+        _id: art._id.toString(),
+        title: art.title,
+        artist: art.artist,
+        artistId: resolvedArtistId,
+        artistSpecialization: resolvedSpec,
+        category: art.category,
+        price: art.price,
+        medium: art.medium || 'Canvas & Mixed Medium',
+        dimensions: art.dimensions || 'Custom Size',
+        description: art.description,
+        imageUrl: normalizeArtworkImageUrl(art.imageUrl),
+        location: art.location,
+        roughLat: typeof art.roughLat === 'number' ? art.roughLat : null,
+        roughLng: typeof art.roughLng === 'number' ? art.roughLng : null,
+        roughLocationLabel: art.roughLocationLabel || '',
+        likes: art.likes || 0,
+        featured: art.featured || false,
+        createdAt: art.createdAt
+      };
+    });
     return res.json(mapped);
   } catch (err: any) {
     if (MONGO_URI) {
@@ -1805,7 +1976,20 @@ app.get('/api/artworks', async (_req: Request, res: Response) => {
 
 app.post('/api/artworks', async (req: Request, res: Response) => {
   try {
-    const { title, artist, category, price, medium, dimensions, description, imageUrl, location } = req.body;
+    const authUser = await getAuthenticatedUser(req);
+    const {
+      title,
+      artist,
+      artistId,
+      artistSpecialization,
+      category,
+      price,
+      medium,
+      dimensions,
+      description,
+      imageUrl,
+      location
+    } = req.body;
 
     if (!title || !price || !category || Number(price) <= 0) {
       return res.status(400).json({ message: 'Valid title, category, and positive price are required' });
@@ -1813,10 +1997,18 @@ app.post('/api/artworks', async (req: Request, res: Response) => {
 
     const cleanLocation = location ? String(location).trim() : 'Bengaluru Local';
     const geoRes = await geocodeRoughLocation(cleanLocation);
+    const resolvedArtistName = (artist || authUser?.name || 'Local Artisan').trim();
+    const resolvedArtistId = String(artistId || authUser?.id || '').trim();
+    const resolvedSpec =
+      (typeof artistSpecialization === 'string' && artistSpecialization.trim()) ||
+      authUser?.specialization ||
+      getArtistSpecializationByNameOrId(resolvedArtistId, resolvedArtistName);
 
     const artworkPayload = {
       title: title.trim(),
-      artist: (artist || 'Local Artisan').trim(),
+      artist: resolvedArtistName,
+      artistId: resolvedArtistId,
+      artistSpecialization: resolvedSpec,
       category: category.trim(),
       price: Number(price),
       medium: medium ? medium.trim() : 'Canvas & Acrylic',
@@ -1891,6 +2083,165 @@ app.patch('/api/artworks/:id/like', async (req: Request, res: Response) => {
     return res.json({ id: updated._id.toString(), likes: Math.max(0, updated.likes || 0) });
   } catch (err: any) {
     return res.status(400).json({ message: err.message || 'Failed to update likes' });
+  }
+});
+
+// ==================== ARTIST PROFILE & PORTFOLIO ROUTES ====================
+
+app.get('/api/artists/:id', async (req: Request, res: Response) => {
+  try {
+    const rawId = decodeURIComponent(String(req.params.id || '')).trim();
+    if (!rawId) {
+      return res.status(400).json({ message: 'Artist ID is required' });
+    }
+
+    const seedMatch = findSeedArtist(rawId);
+    const ready = await ensureMongoReady();
+
+    if (!ready) {
+      if (MONGO_URI) {
+        return res.status(503).json({ message: 'MongoDB Atlas is temporarily unavailable.' });
+      }
+
+      const memArtist = memStore.users.find(
+        (u) =>
+          u.role === 'artist' &&
+          (String(u.id) === rawId || u.name.trim().toLowerCase() === rawId.toLowerCase())
+      );
+
+      let artistPayload: any = null;
+      if (memArtist) {
+        artistPayload = {
+          id: memArtist.id,
+          _id: memArtist.id,
+          name: memArtist.name,
+          bio: memArtist.bio || '',
+          location: memArtist.location || 'Bengaluru Local',
+          specialization: memArtist.specialization || 'Fine Arts',
+          profileImage: memArtist.profileImage || '',
+          isVerified: memArtist.isVerified ?? true,
+          roughLocationLabel: memArtist.roughLocationLabel || ''
+        };
+      } else if (seedMatch) {
+        const override = demoProfileOverrides.get(seedMatch.id);
+        artistPayload = {
+          id: seedMatch.id,
+          _id: seedMatch.id,
+          name: override?.name || seedMatch.name,
+          bio: override?.bio ?? seedMatch.bio,
+          location: override?.location || seedMatch.location,
+          specialization: override?.specialization || seedMatch.specialization,
+          profileImage: seedMatch.profileImage || '',
+          isVerified: seedMatch.isVerified,
+          roughLocationLabel: ''
+        };
+      }
+
+      if (!artistPayload) {
+        return res.status(404).json({ message: 'Artist not found or is not an artist account' });
+      }
+
+      const artistArtworks = memStore.artworks
+        .filter(
+          (art) =>
+            (art.artistId && String(art.artistId) === String(artistPayload.id)) ||
+            String(art.artist || '').trim().toLowerCase() === artistPayload.name.trim().toLowerCase()
+        )
+        .map((art) => ({
+          ...art,
+          artistId: art.artistId || artistPayload.id,
+          artistSpecialization: art.artistSpecialization || artistPayload.specialization
+        }));
+
+      return res.status(200).json({
+        artist: artistPayload,
+        artworks: artistArtworks
+      });
+    }
+
+    let artistDoc: any = null;
+    if (mongoose.Types.ObjectId.isValid(rawId)) {
+      artistDoc = await User.findOne({ _id: rawId, role: 'artist' });
+    } else {
+      const escapedName = rawId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      artistDoc = await User.findOne({
+        role: 'artist',
+        name: { $regex: `^${escapedName}$`, $options: 'i' }
+      });
+    }
+
+    let artistPayload: any = null;
+    if (artistDoc) {
+      artistPayload = {
+        id: artistDoc._id.toString(),
+        _id: artistDoc._id.toString(),
+        name: artistDoc.name,
+        bio: artistDoc.bio || '',
+        location: artistDoc.location || 'Bengaluru Local',
+        specialization: artistDoc.specialization || 'Fine Arts',
+        profileImage: artistDoc.profileImage || '',
+        isVerified: artistDoc.isVerified ?? true,
+        roughLocationLabel: artistDoc.roughLocationLabel || ''
+      };
+    } else if (seedMatch) {
+      const override = demoProfileOverrides.get(seedMatch.id);
+      artistPayload = {
+        id: seedMatch.id,
+        _id: seedMatch.id,
+        name: override?.name || seedMatch.name,
+        bio: override?.bio ?? seedMatch.bio,
+        location: override?.location || seedMatch.location,
+        specialization: override?.specialization || seedMatch.specialization,
+        profileImage: seedMatch.profileImage || '',
+        isVerified: seedMatch.isVerified,
+        roughLocationLabel: ''
+      };
+    }
+
+    if (!artistPayload) {
+      return res.status(404).json({ message: 'Artist not found or is not an artist account' });
+    }
+
+    let artworks = await Artwork.find({
+      $or: [{ artistId: artistPayload.id }, { artist: artistPayload.name }]
+    }).sort({ createdAt: -1 });
+
+    if (artworks.length === 0) {
+      const totalCount = await Artwork.countDocuments();
+      if (totalCount === 0) {
+        await Artwork.insertMany(SEED_ARTWORKS);
+        artworks = await Artwork.find({
+          $or: [{ artistId: artistPayload.id }, { artist: artistPayload.name }]
+        }).sort({ createdAt: -1 });
+      }
+    }
+
+    return res.status(200).json({
+      artist: artistPayload,
+      artworks: artworks.map((art) => ({
+        id: art._id.toString(),
+        _id: art._id.toString(),
+        title: art.title,
+        artist: art.artist,
+        artistId: art.artistId || artistPayload.id,
+        artistSpecialization: art.artistSpecialization || artistPayload.specialization,
+        category: art.category,
+        price: art.price,
+        medium: art.medium || 'Canvas & Mixed Medium',
+        dimensions: art.dimensions || 'Custom Size',
+        description: art.description,
+        imageUrl: normalizeArtworkImageUrl(art.imageUrl),
+        location: art.location,
+        roughLat: typeof art.roughLat === 'number' ? art.roughLat : null,
+        roughLng: typeof art.roughLng === 'number' ? art.roughLng : null,
+        roughLocationLabel: art.roughLocationLabel || '',
+        likes: art.likes || 0,
+        featured: art.featured || false,
+        createdAt: art.createdAt
+      }))
+    });
+  } catch (err: any) {
+    return res.status(500).json({ message: err?.message || 'Failed to load artist portfolio' });
   }
 });
 

@@ -14,6 +14,8 @@ const userSchema = new mongoose.Schema(
     roughLocationLabel: { type: String, default: '' },
     roughGeoUpdatedAt: { type: Date, default: null },
     bio: { type: String, default: '' },
+    specialization: { type: String, default: 'Fine Arts' },
+    profileImage: { type: String, default: '' },
     isVerified: { type: Boolean, default: true }
   },
   { timestamps: true }
@@ -25,6 +27,7 @@ const artworkSchema = new mongoose.Schema(
     title: { type: String, required: true },
     artist: { type: String, required: true },
     artistId: { type: String },
+    artistSpecialization: { type: String, default: '' },
     category: { type: String, required: true },
     price: { type: Number, required: true },
     medium: { type: String, default: 'Canvas & Mixed Medium' },
